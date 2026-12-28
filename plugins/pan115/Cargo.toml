@@ -1,0 +1,28 @@
+[package]
+name = "pan115-uploader"
+version.workspace = true
+edition = "2021"
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+bytes = "1"
+cbc = { version = "0.1", features = ["alloc"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crc32fast = "1.5"
+hmac = "0.12"
+lz4_flex = "0.11"
+md-5 = "0.10"
+p224 = { version = "0.13", features = ["ecdh", "arithmetic"] }
+pubgautorec-plugin-sdk = { path = "../../crates/pubgautorec-plugin-sdk" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["io"] }
+urlencoding = "2.1"
+
+[dev-dependencies]
+tempfile = "3"

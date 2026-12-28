@@ -1,0 +1,70 @@
+{
+  "api_version": 1,
+  "id": "webdav",
+  "name": "WebDAV / OpenList",
+  "version": "0.2.0",
+  "category": "cloud_drive",
+  "description": "标准 WebDAV 流式上传（支持 123云盘 / 坚果云 / OpenList / NAS）",
+  "runtime": "native",
+  "entry": {
+    "windows": "webdav-uploader.exe",
+    "unix": "webdav-uploader"
+  },
+  "args": [],
+  "auth": {
+    "mode": "form",
+    "login_fields": [
+      {
+        "key": "base_url",
+        "label": "WebDAV 服务器地址",
+        "type": "text",
+        "required": true,
+        "placeholder": "https://dav.example.com/dav"
+      },
+      {
+        "key": "username",
+        "label": "用户名",
+        "type": "text",
+        "required": true,
+        "placeholder": "输入账号或邮箱"
+      },
+      {
+        "key": "password",
+        "label": "密码 / 应用密码",
+        "type": "password",
+        "required": true,
+        "placeholder": "输入密码或应用专用密码"
+      },
+      {
+        "key": "default_remote_dir",
+        "label": "默认远端目录",
+        "type": "text",
+        "required": false,
+        "default": "/PUBGAutoRec",
+        "placeholder": "/PUBGAutoRec"
+      }
+    ]
+  },
+  "upload_fields": [
+    {
+      "key": "remote_dir",
+      "label": "目标远端目录",
+      "type": "text",
+      "required": true,
+      "default": "/PUBGAutoRec",
+      "placeholder": "/PUBGAutoRec"
+    },
+    {
+      "key": "remote_name",
+      "label": "远端文件名",
+      "type": "text",
+      "required": true,
+      "default_template": "{{filename}}",
+      "placeholder": "clip.mp4"
+    }
+  ],
+  "capabilities": {
+    "supports_progress": true,
+    "supports_cancel": true
+  }
+}

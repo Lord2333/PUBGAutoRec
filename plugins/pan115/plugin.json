@@ -1,0 +1,67 @@
+{
+  "api_version": 1,
+  "id": "pan115",
+  "name": "115 网盘",
+  "version": "0.2.0",
+  "category": "cloud_drive",
+  "description": "扫码直连 115 网盘，支持秒传与阿里云 OSS 分片直传",
+  "runtime": "native",
+  "entry": {
+    "windows": "pan115-uploader.exe",
+    "unix": "pan115-uploader"
+  },
+  "args": [],
+  "auth": {
+    "mode": "qr_or_cookie",
+    "login_fields": [
+      {
+        "key": "login_app",
+        "label": "扫码终端（防互踢）",
+        "type": "select",
+        "default": "alipaymini",
+        "options": [
+          { "value": "alipaymini", "label": "支付宝小程序（推荐，不踢手机端）" },
+          { "value": "wechatmini", "label": "微信小程序" },
+          { "value": "qandroid", "label": "115 管理端 Android" },
+          { "value": "tv", "label": "TV 端" },
+          { "value": "web", "label": "网页端" }
+        ]
+      },
+      {
+        "key": "cookie_override",
+        "label": "或直接粘贴 Cookie（可选）",
+        "type": "password",
+        "required": false,
+        "placeholder": "UID=...; CID=...; SEID=...; KID=..."
+      }
+    ]
+  },
+  "upload_fields": [
+    {
+      "key": "target_cid",
+      "label": "目标目录 CID（0 为根目录）",
+      "type": "text",
+      "default": "0",
+      "required": true
+    },
+    {
+      "key": "subfolder_name",
+      "label": "自动创建/定位子目录名（可选，如 PUBGAutoRec）",
+      "type": "text",
+      "default": "",
+      "required": false,
+      "placeholder": "留空则直接上传到目标目录 CID"
+    },
+    {
+      "key": "remote_name",
+      "label": "远端文件名",
+      "type": "text",
+      "default_template": "{{filename}}",
+      "required": true
+    }
+  ],
+  "capabilities": {
+    "supports_progress": true,
+    "supports_cancel": true
+  }
+}

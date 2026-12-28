@@ -1,0 +1,91 @@
+{
+  "api_version": 1,
+  "id": "bilibili",
+  "name": "哔哩哔哩 (B站)",
+  "version": "0.2.0",
+  "category": "social",
+  "description": "B站 TV 端扫码登录 + upos 多线路分片直传 + App 接口投稿（规避网吧 IP 极验风控）",
+  "runtime": "native",
+  "entry": {
+    "windows": "bilibili-uploader.exe",
+    "unix": "bilibili-uploader"
+  },
+  "args": [],
+  "auth": {
+    "mode": "qr",
+    "login_fields": []
+  },
+  "upload_fields": [
+    {
+      "key": "title",
+      "label": "稿件标题",
+      "type": "text",
+      "required": true,
+      "default_template": "PUBG {{map}} {{kills}}杀下饭/高光实录",
+      "placeholder": "最多 80 字，支持对局元数据自动填充"
+    },
+    {
+      "key": "tid",
+      "label": "投稿分区",
+      "type": "select",
+      "required": true,
+      "default": "171",
+      "options": [
+        { "value": "171", "label": "电子竞技" },
+        { "value": "65", "label": "网络游戏" },
+        { "value": "17", "label": "单机游戏" }
+      ]
+    },
+    {
+      "key": "tag",
+      "label": "视频标签",
+      "type": "tags",
+      "required": true,
+      "default": "PUBG,绝地求生,下饭操作",
+      "placeholder": "多个标签以逗号分隔"
+    },
+    {
+      "key": "desc",
+      "label": "视频简介",
+      "type": "textarea",
+      "required": false,
+      "default_template": "PUBGAutoRec 本地录制导出 - {{map}} {{kills}}杀",
+      "placeholder": "选填，可留空"
+    },
+    {
+      "key": "upcdn",
+      "label": "上传线路",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "options": [
+        { "value": "auto", "label": "自动线路" },
+        { "value": "bda2", "label": "百度云" },
+        { "value": "qn", "label": "七牛云" },
+        { "value": "ws", "label": "网宿" }
+      ]
+    },
+    {
+      "key": "auto_cover",
+      "label": "自动截取第 2 秒作为视频封面",
+      "type": "checkbox",
+      "required": false,
+      "default": true
+    },
+    {
+      "key": "submit_api",
+      "label": "投稿接口",
+      "type": "select",
+      "required": false,
+      "default": "app",
+      "options": [
+        { "value": "app", "label": "App 接口（推荐，规避网吧极验）" },
+        { "value": "web", "label": "Web 接口" }
+      ]
+    }
+  ],
+  "capabilities": {
+    "supports_progress": true,
+    "supports_cancel": true
+  }
+}

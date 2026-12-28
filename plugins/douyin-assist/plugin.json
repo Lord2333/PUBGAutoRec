@@ -1,0 +1,54 @@
+{
+  "api_version": 1,
+  "id": "douyin-assist",
+  "name": "抖音发布助手",
+  "version": "0.2.0",
+  "category": "assistant",
+  "description": "零风控半自动助手：一键复制标题与话题、打开抖音创作者上传页并高亮定位成片",
+  "runtime": "native",
+  "entry": {
+    "windows": "douyin-assist.exe",
+    "unix": "douyin-assist"
+  },
+  "args": [],
+  "auth": {
+    "mode": "none",
+    "login_fields": []
+  },
+  "upload_fields": [
+    {
+      "key": "title",
+      "label": "视频标题",
+      "type": "text",
+      "required": true,
+      "default_template": "{{map}} {{kills}}杀实战/下饭时刻",
+      "placeholder": "例如：Erangel 4杀实战/下饭时刻"
+    },
+    {
+      "key": "hashtags",
+      "label": "话题标签",
+      "type": "text",
+      "required": false,
+      "default": "#PUBG #绝地求生 #下饭操作 #吃鸡",
+      "placeholder": "多个话题用空格或逗号分隔，自动补全 #"
+    },
+    {
+      "key": "open_browser",
+      "label": "自动打开抖音创作者上传页",
+      "type": "checkbox",
+      "required": false,
+      "default": true
+    },
+    {
+      "key": "reveal_file",
+      "label": "在资源管理器中高亮定位成片",
+      "type": "checkbox",
+      "required": false,
+      "default": true
+    }
+  ],
+  "capabilities": {
+    "supports_progress": false,
+    "supports_cancel": false
+  }
+}
