@@ -4,27 +4,32 @@
 
 .DESCRIPTION
     Builds one or all of the following portable Windows x64 release archives:
-    - full: PUBGAutoRec-<Version>-win-x64-portable-full.zip
-            (PUBGAutoRec.exe + bin/ffmpeg.exe + slimmed OBS 30.2.3 + empty cache/clips/exports)
-    - lite: PUBGAutoRec-<Version>-win-x64-portable-lite.zip
-            (PUBGAutoRec.exe + bin/ffmpeg.exe + empty cache/clips/exports, without obs-portable/)
-    - obs:  PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
-            (top-level obs-portable/ directory matching full layout when extracted alongside lite)
+    - full:    PUBGAutoRec-<Version>-win-x64-portable-full.zip
+               (PUBGAutoRec.exe + bin/ffmpeg.exe + slimmed OBS 30.2.3 + empty cache/clips/exports/plugins)
+    - lite:    PUBGAutoRec-<Version>-win-x64-portable-lite.zip
+               (PUBGAutoRec.exe + bin/ffmpeg.exe + empty cache/clips/exports/plugins, without obs-portable/)
+    - obs:     PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
+               (top-level obs-portable/ directory matching full layout when extracted alongside lite)
+    - plugins: PUBGAutoRec-plugins-<Version>-win-x64.zip
+               (top-level plugins/ directory containing official upload plugins: webdav, pan115, bilibili, douyin-assist)
     - SHA256SUMS.txt (lowercase SHA-256 checksums, LF line endings, UTF-8 without BOM)
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.1 -Variant all
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.2 -Variant all
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.1 -Variant lite -OutputDir .\release
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.2 -Variant lite -OutputDir .\release
 
 .EXAMPLE
     pwsh -File scripts/package-portable.ps1 -Variant obs
+
+.EXAMPLE
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.2 -Variant plugins
 #>
 
 param(
-    [string]$Version = "alpha0.1",
-    [ValidateSet("all", "full", "lite", "obs")]
+    [string]$Version = "alpha0.2",
+    [ValidateSet("all", "full", "lite", "obs", "plugins")]
     [string]$Variant = "all",
     [string]$OutputDir = "",
     [string]$OutputZip = "",
@@ -44,21 +49,24 @@ $FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 $MaxFullZipSizeMB = 180
 $MaxLiteZipSizeMB = 95
 $MaxObsZipSizeMB = 130
+$MaxPluginsZipSizeMB = 25
 
 $BuildFull = ($Variant -eq "all" -or $Variant -eq "full")
 $BuildLite = ($Variant -eq "all" -or $Variant -eq "lite")
 $BuildObs = ($Variant -eq "all" -or $Variant -eq "obs")
+$BuildPlugins = ($Variant -eq "all" -or $Variant -eq "plugins")
 
 $NeedApp = ($BuildFull -or $BuildLite)
 $NeedFfmpeg = ($BuildFull -or $BuildLite)
 $NeedObs = ($BuildFull -or $BuildObs)
+$NeedVersion = ($BuildFull -or $BuildLite -or $BuildPlugins)
 
-if ($NeedApp -and [string]::IsNullOrWhiteSpace($Version)) {
-    throw "-Version cannot be empty when packaging 'all', 'full', or 'lite'."
+if ($NeedVersion -and [string]::IsNullOrWhiteSpace($Version)) {
+    throw "-Version cannot be empty when packaging 'all', 'full', 'lite', or 'plugins'."
 }
 
 if (-not [string]::IsNullOrWhiteSpace($OutputZip) -and $Variant -eq "all") {
-    throw "-OutputZip can only be used with a single variant ('full', 'lite', or 'obs'). Use -OutputDir with -Variant all."
+    throw "-OutputZip can only be used with a single variant ('full', 'lite', 'obs', or 'plugins'). Use -OutputDir with -Variant all."
 }
 
 function Resolve-AbsolutePath {
@@ -187,8 +195,71 @@ function Initialize-AppStageDirectory {
     New-Item -ItemType Directory -Path (Join-Path $StageDir "cache") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "clips") -Force | Out-Null
     New-Item -ItemType Directory -Path (Join-Path $StageDir "exports") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "plugins") -Force | Out-Null
 
     Copy-Item -LiteralPath $SourceExePath -Destination (Join-Path $StageDir "PUBGAutoRec.exe") -Force
+}
+
+function Find-PluginExecutable {
+    param(
+        [Parameter(Mandatory = $true)][string]$BinaryName,
+        [Parameter(Mandatory = $true)][string]$RepoRootPath
+    )
+
+    $candidates = @(
+        (Join-Path $RepoRootPath "target\release\$BinaryName"),
+        (Join-Path $RepoRootPath "src-tauri\target\release\$BinaryName")
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) {
+            return $candidate
+        }
+    }
+
+    throw "Could not find compiled plugin release executable '$BinaryName'. Checked target\release\$BinaryName and src-tauri\target\release\$BinaryName. Build first with: cargo build --release -p webdav-uploader -p pan115-uploader -p bilibili-uploader -p douyin-assist"
+}
+
+function Install-OfficialPlugins {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetPluginsDir,
+        [Parameter(Mandatory = $true)][string]$RepoRootPath,
+        [Parameter(Mandatory = $true)][hashtable[]]$Plugins
+    )
+
+    if (Test-Path -LiteralPath $TargetPluginsDir) {
+        Remove-Item -LiteralPath $TargetPluginsDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $TargetPluginsDir -Force | Out-Null
+
+    foreach ($plugin in $Plugins) {
+        $pluginId = [string]$plugin.Id
+        $binName = [string]$plugin.Bin
+        $manifestRel = [string]$plugin.Manifest
+
+        $manifestSrc = Join-Path $RepoRootPath $manifestRel
+        if (-not (Test-Path -LiteralPath $manifestSrc)) {
+            throw "Missing official plugin manifest for '$pluginId': $manifestSrc"
+        }
+
+        try {
+            $manifestObj = Get-Content -LiteralPath $manifestSrc -Raw -Encoding utf8 | ConvertFrom-Json
+        } catch {
+            throw "Invalid JSON in official plugin manifest '$manifestSrc': $_"
+        }
+        if ($null -eq $manifestObj -or $null -eq $manifestObj.PSObject.Properties["id"] -or $manifestObj.id -ne $pluginId) {
+            throw "Plugin manifest id mismatch in '$manifestSrc': expected '$pluginId'."
+        }
+
+        $binSrc = Find-PluginExecutable -BinaryName $binName -RepoRootPath $RepoRootPath
+        $pluginDestDir = Join-Path $TargetPluginsDir $pluginId
+        New-Item -ItemType Directory -Path $pluginDestDir -Force | Out-Null
+
+        Copy-Item -LiteralPath $manifestSrc -Destination (Join-Path $pluginDestDir "plugin.json") -Force
+        Copy-Item -LiteralPath $binSrc -Destination (Join-Path $pluginDestDir $binName) -Force
+
+        $binSizeMB = [math]::Round((Get-Item -LiteralPath $binSrc).Length / 1MB, 2)
+        Write-Host "[plugins] Staged $pluginId ($binName, $binSizeMB MB)"
+    }
 }
 
 function Install-SlimObs {
@@ -374,7 +445,8 @@ function New-PortableZip {
         [Parameter(Mandatory = $true)][string]$Label,
         [Parameter(Mandatory = $true)][string[]]$RequiredEntries,
         [string]$RequiredPrefix = "",
-        [string[]]$ForbiddenPrefixes = @()
+        [string[]]$ForbiddenPrefixes = @(),
+        [string[]]$EmptyDirectories = @()
     )
 
     $resolvedSource = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\', '/')
@@ -415,6 +487,11 @@ function New-PortableZip {
                     throw "[$Label] Forbidden ZIP entry found ('$forbidden'): $normalized"
                 }
             }
+            foreach ($emptyDir in $EmptyDirectories) {
+                if ($normalized.StartsWith($emptyDir, [System.StringComparison]::OrdinalIgnoreCase) -and -not $normalized.Equals($emptyDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "[$Label] Directory '$emptyDir' must remain empty (zero-bloat guard), found unexpected entry: $normalized"
+                }
+            }
         }
         foreach ($requiredEntry in $RequiredEntries) {
             if (-not $entrySet.Contains($requiredEntry)) {
@@ -430,8 +507,8 @@ function New-PortableZip {
     $maxSizeBytes = [long]$MaxSizeMB * 1MB
     Write-Host "[done] [$Label] Package created: $resolvedZip ($zipSizeMB MB)"
 
-    if ($zipSizeBytes -ge $maxSizeBytes) {
-        throw "[$Label] Package size sanity check failed: $zipSizeMB MB ($zipSizeBytes bytes) >= $MaxSizeMB MB limit. Verify OBS browser/CEF stripping and bundle contents."
+    if ($zipSizeBytes -gt $maxSizeBytes) {
+        throw "[$Label] Package size sanity check failed: $zipSizeMB MB ($zipSizeBytes bytes) > $MaxSizeMB MB limit. Verify bundle contents and stripping."
     }
 }
 
@@ -465,9 +542,17 @@ $StageRoot = Join-Path $RepoRoot "dist-portable"
 $DistFullDir = Join-Path $StageRoot "dist-portable-full"
 $DistLiteDir = Join-Path $StageRoot "dist-portable-lite"
 $DistObsStageDir = Join-Path $StageRoot "dist-portable-obs"
+$DistPluginsStageDir = Join-Path $StageRoot "dist-portable-plugins"
 $TemplatesDir = Join-Path $RepoRoot "obs-templates"
 $TempDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
 $CurrentDir = (Get-Location).Path
+
+$OfficialPlugins = @(
+    @{ Id = "webdav";        Bin = "webdav-uploader.exe";   Manifest = "plugins\webdav\plugin.json" },
+    @{ Id = "pan115";        Bin = "pan115-uploader.exe";   Manifest = "plugins\pan115\plugin.json" },
+    @{ Id = "bilibili";      Bin = "bilibili-uploader.exe"; Manifest = "plugins\bilibili\plugin.json" },
+    @{ Id = "douyin-assist"; Bin = "douyin-assist.exe";     Manifest = "plugins\douyin-assist\plugin.json" }
+)
 
 $ResolvedOutputZip = ""
 if (-not [string]::IsNullOrWhiteSpace($OutputZip)) {
@@ -507,6 +592,12 @@ $ObsZipPath = if ($BuildObs -and -not [string]::IsNullOrWhiteSpace($ResolvedOutp
     Join-Path $OutputDir "PUBGAutoRec-obs-$ObsVersion-slim-win-x64.zip"
 }
 
+$PluginsZipPath = if ($BuildPlugins -and -not [string]::IsNullOrWhiteSpace($ResolvedOutputZip)) {
+    $ResolvedOutputZip
+} else {
+    Join-Path $OutputDir "PUBGAutoRec-plugins-$Version-win-x64.zip"
+}
+
 # 2. Locate compiled PUBGAutoRec release executable (only when building full/lite)
 $ResolvedExePath = ""
 if ($NeedApp) {
@@ -518,6 +609,9 @@ Write-Host "[packager] Version:    $Version"
 Write-Host "[packager] Output Dir: $OutputDir"
 if ($NeedApp) {
     Write-Host "[packager] Executable: $ResolvedExePath"
+}
+if ($BuildPlugins) {
+    Write-Host "[packager] Plugins:    $(($OfficialPlugins | ForEach-Object { $_.Id }) -join ', ')"
 }
 
 # 3. Prepare clean staging directories
@@ -566,6 +660,20 @@ if ($NeedObs) {
         -ObsDownloadUrl $ObsUrl
 }
 
+# 5b. Stage official upload plugins (only when building all/plugins)
+$PluginsStageDir = ""
+if ($BuildPlugins) {
+    if (Test-Path -LiteralPath $DistPluginsStageDir) {
+        Remove-Item -LiteralPath $DistPluginsStageDir -Recurse -Force
+    }
+    $PluginsStageDir = Join-Path $DistPluginsStageDir "plugins"
+
+    Install-OfficialPlugins `
+        -TargetPluginsDir $PluginsStageDir `
+        -RepoRootPath $RepoRoot `
+        -Plugins $OfficialPlugins
+}
+
 # 6. Build requested ZIP packages and enforce structure + size sanity guards
 $obsRequiredEntries = @(
     "obs-portable/portable_mode.txt",
@@ -583,10 +691,22 @@ $liteRequiredEntries = @(
     "bin/ffmpeg.exe",
     "cache/",
     "clips/",
-    "exports/"
+    "exports/",
+    "plugins/"
 )
 
 $fullRequiredEntries = $liteRequiredEntries + $obsRequiredEntries
+
+$pluginsRequiredEntries = @(
+    "plugins/webdav/plugin.json",
+    "plugins/webdav/webdav-uploader.exe",
+    "plugins/pan115/plugin.json",
+    "plugins/pan115/pan115-uploader.exe",
+    "plugins/bilibili/plugin.json",
+    "plugins/bilibili/bilibili-uploader.exe",
+    "plugins/douyin-assist/plugin.json",
+    "plugins/douyin-assist/douyin-assist.exe"
+)
 
 $producedZips = [System.Collections.Generic.List[string]]::new()
 
@@ -597,7 +717,8 @@ if ($BuildFull) {
         -IncludeBaseDir $false `
         -MaxSizeMB $MaxFullZipSizeMB `
         -Label "full" `
-        -RequiredEntries $fullRequiredEntries
+        -RequiredEntries $fullRequiredEntries `
+        -EmptyDirectories @("plugins/")
     $producedZips.Add($FullZipPath)
 }
 
@@ -609,7 +730,8 @@ if ($BuildLite) {
         -MaxSizeMB $MaxLiteZipSizeMB `
         -Label "lite" `
         -RequiredEntries $liteRequiredEntries `
-        -ForbiddenPrefixes @("obs-portable/")
+        -ForbiddenPrefixes @("obs-portable/") `
+        -EmptyDirectories @("plugins/")
     $producedZips.Add($LiteZipPath)
 }
 
@@ -623,6 +745,18 @@ if ($BuildObs) {
         -RequiredEntries $obsRequiredEntries `
         -RequiredPrefix "obs-portable/"
     $producedZips.Add($ObsZipPath)
+}
+
+if ($BuildPlugins) {
+    New-PortableZip `
+        -SourceDir $PluginsStageDir `
+        -ZipPath $PluginsZipPath `
+        -IncludeBaseDir $true `
+        -MaxSizeMB $MaxPluginsZipSizeMB `
+        -Label "plugins" `
+        -RequiredEntries $pluginsRequiredEntries `
+        -RequiredPrefix "plugins/"
+    $producedZips.Add($PluginsZipPath)
 }
 
 # 7. Write SHA256SUMS.txt (lowercase sha256, two spaces, filename, LF, UTF-8 no BOM)

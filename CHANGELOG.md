@@ -2,7 +2,37 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范记录重要变更。
 
-> **版本号映射规范**：对外展示的里程碑版本号与软件内部 SemVer 一一对应，例如 `alpha0.1` = `0.1.0-alpha.1`（统一同步于 Rust `Cargo.toml`、`package.json`、`tauri.conf.json` 与发布产物）。
+> **版本号映射规范**：对外展示的里程碑版本号与软件内部 SemVer 一一对应，例如 `alpha0.2` = `0.2.0-alpha.2`、`alpha0.1` = `0.1.0-alpha.1`（统一同步于 Rust `Cargo.toml`、`package.json`、`tauri.conf.json` 与发布产物）。
+
+---
+
+## [alpha0.2] (0.2.0-alpha.2) - 2026-12-28
+
+在保持主程序「零账号、纯离线、免 VPN、极小体积」定位不变的前提下，新增开放外置上传插件系统（Plugin Protocol v1）、4 个轻量原生 Rust 官方参考插件、网吧「下机即焚」临时凭证隔离与后台非阻塞上传工作流。
+
+### 新增功能 (Added)
+
+- **开放外置上传插件引擎（Plugin Protocol v1）**：主程序扫描 `./plugins/<id>/plugin.json`（不装插件时零网络请求、零登录入口、零体积膨胀），通过语言无关的 UTF-8 JSONL 标准输入/输出驱动子进程，支持 `native` / `python` / `node` 三类白名单运行时，实现同插件串行防冲突、跨插件并发上传。
+- **4 个轻量原生 Rust 官方参考插件**（单文件 `.exe`，零运行时依赖）：
+  - **`webdav`**：通用 WebDAV / OpenList 流式上传（兼容 123云盘、坚果云、群晖/飞牛 NAS 与 OpenList），支持 `PROPFIND` 鉴权、逐级 `MKCOL` 自动建目录与分块流式 `PUT` 实时速率上报；
+  - **`pan115`**：115 网盘扫码直连（支持 `alipaymini`/`wechatmini`/`qandroid`/`tv`/`web` 防互踢终端及粘贴 Cookie 兜底）、纯 Rust `ec115` 加密握手与 SHA1 秒传（含 `status == 7` 二次抽样校验）以及阿里云 OSS V1 签名分片直传；
+  - **`bilibili`**：B 站 BiliTV 端扫码登录 + `upos` 多线路并发分片直传 + `/x/vu/app/add` App 接口投稿（规避网吧公共 IP 触发 Web 端极验验证码，可选切换 Web 接口）+ 复用内置 FFmpeg 可选自动抽帧封面；
+  - **`douyin-assist`**：抖音零风控半自动发布助手，一键复制标题与话题文案、打开 `creator.douyin.com` 发布页并在资源管理器中高亮定位成片。
+- **后台非阻塞上传 UI 与动态表单**：新增 Schema 驱动的 `UploadModal`（插件切换、内置二维码渲染、动态上传表单、实时进度/速率/取消、结果链接复制与打开）、`TopBar` 后台上传进度胶囊（关闭弹窗不中断上传）、`ExportProgressModal` 导出完成「一键上传」按钮、`FoldersView` 已导出成片「上传」按钮，以及 `SettingsModal` 第 5 标签页「上传插件」。
+- **导出成片元数据关联（`<export_dir>/_export_meta.json`）**：导出成片成功时自动原子记录对局地图、击杀、排名与标题（保留最近 200 条），支持在上传表单中通过 `{{map}}`、`{{kills}}`、`{{rank}}`、`{{date}}`、`{{filename}}`、`{{title}}` 模板变量自动预填标题与文件名。
+- **开发者协议规范与 Rust SDK**：新增 [`docs/PLUGIN_PROTOCOL.md`](./docs/PLUGIN_PROTOCOL.md) 开放插件协议 v1 完整规范（含零依赖 Python 起步模板与 Rust SDK 起步示例），并新增工作区共享 SDK crate `crates/pubgautorec-plugin-sdk`。
+
+### 安全与可靠性 (Security & Reliability)
+
+- **网吧「下机即焚」双目录密钥隔离**：强制拆分非敏感配置目录（`PUBGAUTOREC_PLUGIN_DATA_DIR`）与敏感凭证目录（`PUBGAUTOREC_PLUGIN_SECRET_DIR`）。在「设置 → 上传插件」开启「下机即焚」（`ephemeral_auth_on_exit`）后，登录凭证仅存系统临时目录 `%TEMP%\PUBGAutoRec-session-<uuid>\<id>`，**全程永不写入用户 U 盘或 `./plugins/`**；退出软件时同步清空，且每次启动自动清扫上次崩溃/断电残留的临时会话目录（非敏感配置仍完整保留）。
+- **Windows Job Object 子进程树回收与路径安全**：严格拒绝 `entry` 路径中的 `..` / 绝对路径 / 符号链接越权与不兼容的 `api_version`；取消上传或扫码时先发送 `{"action":"cancel"}` 给予 2 秒优雅退出窗口，超时或主程序退出时经由 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 回收整棵子进程树（含抽帧 `ffmpeg.exe`），零僵尸进程残留，且绝不破坏 `./exports/` 中的本地成片。
+- **主窗口关闭上传保护（`CloseRequested`）**：存在活跃上传任务时拦截直接关窗并弹出确认对话框，用户确认后有序中止全部上传任务、清理临时凭证目录再安全退出。
+- **向后兼容 `alpha0.1` 配置**：`config.json` 新增的 `plugins` 配置块支持默认回退，老版本便携包升级无需手动迁移配置。
+
+### 打包与发布 (Packaging & CI)
+
+- **四变体绿色便携打包与独立插件包**：扩展 `scripts/package-portable.ps1` 支持 `-Variant all|full|lite|obs|plugins`，新增输出独立官方插件包 `PUBGAutoRec-plugins-alpha0.2-win-x64.zip`（≤ 25 MB，顶层 `plugins/`，与 `full` 或 `lite` 解压至同一目录即合并）并纳入 `SHA256SUMS.txt`；`full` 与 `lite` 仅预置空 `plugins/` 目录，保持主包零膨胀。
+- **GitHub Actions CI 升级**：Linux `test` 任务同步覆盖 `pubgautorec-core`、`pubgautorec-plugin-sdk`、4 个官方插件单元测试及 `plugin.json` 校验；Windows 发布流程自动构建并打包全部 4 个便携 ZIP 与 `SHA256SUMS.txt`。
 
 ---
 

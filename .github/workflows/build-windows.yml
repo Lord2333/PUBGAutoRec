@@ -15,16 +15,16 @@ permissions:
 
 jobs:
   test:
-    name: Test Core & Frontend (Ubuntu)
+    name: Test Core, Plugins & Frontend (Ubuntu)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install FFmpeg for core media tests
+      - name: Install FFmpeg and jq for core media and manifest tests
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg
+          sudo apt-get install -y ffmpeg jq
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v6
@@ -43,8 +43,13 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust core tests
-        run: cargo test -p pubgautorec-core
+      - name: Validate official plugin manifests
+        run: |
+          jq . plugins/webdav/plugin.json plugins/pan115/plugin.json plugins/bilibili/plugin.json plugins/douyin-assist/plugin.json > /dev/null
+          jq . plugins/*/plugin.json > /dev/null
+
+      - name: Run Rust workspace tests (core, plugin SDK, and plugins)
+        run: cargo test --workspace --exclude pubgautorec
 
       - name: Install frontend dependencies, test, typecheck, and build
         run: |
@@ -60,7 +65,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.1' }}
+      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.2' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -93,7 +98,10 @@ jobs:
       - name: Build Tauri v2 Windows release binary (no installer)
         run: pnpm exec tauri build --no-bundle
 
-      - name: Assemble Windows portable packages (full, lite, obs + SHA256SUMS)
+      - name: Build official upload plugin release binaries
+        run: cargo build --release -p webdav-uploader -p pan115-uploader -p bilibili-uploader -p douyin-assist
+
+      - name: Assemble Windows portable packages (full, lite, obs, plugins + SHA256SUMS)
         shell: pwsh
         run: pwsh -File scripts/package-portable.ps1 -Version "$env:RELEASE_VERSION" -Variant all
 
@@ -105,6 +113,7 @@ jobs:
             PUBGAutoRec-*-win-x64-portable-full.zip
             PUBGAutoRec-*-win-x64-portable-lite.zip
             PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
+            PUBGAutoRec-plugins-*-win-x64.zip
             SHA256SUMS.txt
           if-no-files-found: error
 
@@ -117,6 +126,7 @@ jobs:
             PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64-portable-full.zip
             PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64-portable-lite.zip
             PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
+            PUBGAutoRec-plugins-${{ env.RELEASE_VERSION }}-win-x64.zip
             SHA256SUMS.txt
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
@@ -126,10 +136,16 @@ jobs:
 
             | 文件名 | 包含内容 | 适用场景 |
             | --- | --- | --- |
-            | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-full.zip` | 主程序 + FFmpeg + 精简 OBS `30.2.3` | 首次使用 / 网吧一步解压即用（推荐） |
-            | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-lite.zip` | 主程序 + FFmpeg（不含 OBS） | 已有精简 OBS / 后续版本轻量覆盖升级 / 或自带 OBS 连接 `127.0.0.1:44551` |
+            | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-full.zip` | 主程序 + FFmpeg + 精简 OBS `30.2.3` + 空 `plugins/` 目录 | 首次使用 / 网吧一步解压即用（推荐，本体零登录、纯离线） |
+            | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-lite.zip` | 主程序 + FFmpeg + 空 `plugins/` 目录（不含 OBS） | 已有精简 OBS / 后续版本轻量覆盖升级 / 或自带 OBS 连接 `127.0.0.1:44551` |
             | `PUBGAutoRec-obs-30.2.3-slim-win-x64.zip` | 本项目精简预配置版 OBS `30.2.3`（顶层 `obs-portable/`） | 与轻量包解压至同一目录即可合并为完整便携环境，无需重复下载 |
+            | `PUBGAutoRec-plugins-${{ github.ref_name }}-win-x64.zip` | 4 个官方上传插件（顶层 `plugins/`：`webdav`、`pan115`、`bilibili`、`douyin-assist`） | 可选外置上传插件包（≤ 25 MB）；解压到 `full` 或 `lite` 同目录即可合并使用，不装则主程序零膨胀 |
+            | `SHA256SUMS.txt` | 以上 4 个 ZIP 发布包的 SHA-256 校验和 | 验证压缩包完整性与防篡改 |
 
-            > **合并使用说明**：将 `portable-lite` 与 `obs-30.2.3-slim` 解压到**同一个文件夹**，合并后的目录结构与 `portable-full` 完全一致（包含 `PUBGAutoRec.exe`、`bin/ffmpeg.exe` 与 `obs-portable/`）。
+            > **合并使用说明**：
+            > - 将 `portable-lite` 与 `obs-30.2.3-slim` 解压到**同一个文件夹**，合并后的目录结构与 `portable-full` 完全一致（包含 `PUBGAutoRec.exe`、`bin/ffmpeg.exe`、`obs-portable/` 与 `plugins/`）。
+            > - 需要一键上传成片到网盘或视频平台时，将 `PUBGAutoRec-plugins-${{ github.ref_name }}-win-x64.zip` 解压到 **`full` 或 `lite` 的同一个目录**（与 `PUBGAutoRec.exe` 同级），顶层 `plugins/` 会自动合并至 `./plugins/<插件名>/`，在「设置 → 上传插件」中点击刷新或重启软件即可启用。
+            >
+            > **网吧「下机即焚」安全模式**：在「设置 → 上传插件」中开启**退出软件时自动清空所有插件登录凭证（下机即焚）**后，插件的敏感登录态/密码/Cookie/Token 仅存于系统临时会话目录（`%TEMP%`），**永不写入用户 U 盘或注册表**；退出软件时自动清空，且下次启动会自动清扫异常崩溃残留。
             >
             > **校验说明**：可通过 `SHA256SUMS.txt` 校验压缩包完整性（PowerShell：`Get-FileHash <zip文件名> -Algorithm SHA256`）。
