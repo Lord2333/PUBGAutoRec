@@ -45,6 +45,11 @@ export type CaptureMode = 'game' | 'display';
 
 export type RecordResolution = 'native_cap_1080p' | 'native';
 
+export interface PluginsConfig {
+  ephemeral_auth_on_exit: boolean;
+  last_plugin_id: string | null;
+}
+
 export interface AppConfig {
   schema_version: number;
   cache_dir: string;
@@ -68,6 +73,7 @@ export interface AppConfig {
   default_export_post_sec: number;
   event_windows: EventWindowsConfig;
   watermark: WatermarkConfig;
+  plugins: PluginsConfig;
 }
 
 export interface ResolvedPaths {
@@ -75,6 +81,7 @@ export interface ResolvedPaths {
   cache_dir: string;
   clips_dir: string;
   export_dir: string;
+  plugins_dir: string;
   demos_dir: string | null;
   watermark_image: string | null;
 }
@@ -220,7 +227,12 @@ export interface ManualMarkEvent {
   timestamp_ms: number;
 }
 
-export type OpenFolderKind = 'clips' | 'exports' | 'cache' | 'reveal_file';
+export type OpenFolderKind =
+  | 'clips'
+  | 'exports'
+  | 'cache'
+  | 'plugins'
+  | 'reveal_file';
 
 export interface UpdateClipArgs {
   matchFolder: string;
@@ -229,4 +241,158 @@ export interface UpdateClipArgs {
   trimEndSec?: number;
   selected?: boolean;
   favorite?: boolean;
+}
+
+export type PluginRuntime = 'native' | 'python' | 'node';
+
+export type PluginCategory = 'cloud_drive' | 'social' | 'assistant';
+
+export type AuthMode = 'none' | 'form' | 'qr' | 'qr_or_cookie';
+
+export type FieldType =
+  | 'text'
+  | 'password'
+  | 'textarea'
+  | 'select'
+  | 'number'
+  | 'checkbox'
+  | 'tags';
+
+export interface FieldOption {
+  value: string;
+  label: string;
+}
+
+export interface FieldSchema {
+  key: string;
+  label: string;
+  type: FieldType;
+  required?: boolean;
+  default?: unknown;
+  default_template?: string | null;
+  placeholder?: string | null;
+  options?: FieldOption[];
+}
+
+export interface PluginEntry {
+  windows?: string | null;
+  unix?: string | null;
+}
+
+export interface PluginAuthSchema {
+  mode: AuthMode;
+  login_fields: FieldSchema[];
+}
+
+export interface PluginCapabilities {
+  supports_progress: boolean;
+  supports_cancel: boolean;
+}
+
+export interface PluginManifest {
+  api_version: number;
+  id: string;
+  name: string;
+  version: string;
+  category: PluginCategory;
+  description: string;
+  runtime: PluginRuntime;
+  entry: PluginEntry;
+  args: string[];
+  auth: PluginAuthSchema;
+  upload_fields: FieldSchema[];
+  capabilities: PluginCapabilities;
+}
+
+export interface DiscoveredPlugin {
+  manifest: PluginManifest;
+  dir: string;
+  entry_path: string;
+}
+
+export interface PluginDiscoveryResult {
+  plugins: DiscoveredPlugin[];
+  warnings: string[];
+}
+
+export interface PluginAuthResult {
+  plugin_id: string;
+  logged_in: boolean;
+  account_name: string | null;
+  message: string | null;
+}
+
+export interface ExportMetaRecord {
+  file_name: string;
+  map_name: string | null;
+  kills: number | null;
+  rank: number | null;
+  label: string;
+  created_at_ms: number;
+}
+
+export interface UploadRequest {
+  plugin_id: string;
+  file_path: string;
+  fields: Record<string, unknown>;
+}
+
+export interface UploadStarted {
+  job_id: string;
+  plugin_id: string;
+  file_path: string;
+}
+
+export interface UploadProgressEvent {
+  job_id: string;
+  plugin_id: string;
+  percent: number;
+  uploaded_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  stage: string;
+  message: string | null;
+}
+
+export interface UploadFinishedEvent {
+  job_id: string;
+  plugin_id: string;
+  success: boolean;
+  cancelled: boolean;
+  url: string | null;
+  error_code: string | null;
+  message: string | null;
+}
+
+export interface PluginQrEvent {
+  session_id: string;
+  plugin_id: string;
+  event_type: 'qr' | 'qr_status';
+  qr_content: string | null;
+  status: string | null;
+  hint: string | null;
+  expires_in_sec: number | null;
+  message: string | null;
+}
+
+export interface CloseConfirmNeededEvent {
+  active_count: number;
+}
+
+export interface UploadJobState {
+  job_id: string;
+  plugin_id: string;
+  file_path: string;
+  file_name: string;
+  percent: number;
+  uploaded_bytes: number;
+  total_bytes: number;
+  speed_bps: number;
+  stage: string;
+  message: string | null;
+  status: 'running' | 'completed' | 'cancelled' | 'error';
+  url: string | null;
+  error_code: string | null;
+  unread: boolean;
+  started_at_ms: number;
 }

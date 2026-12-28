@@ -6,6 +6,7 @@ import {
   FolderOpen,
   FolderSearch,
   Loader2,
+  Upload,
   X,
 } from 'lucide-react';
 import { formatMatchClock } from '@/lib/timelineMath';
@@ -23,6 +24,7 @@ export function ExportProgressModal() {
   const cancelExport = useAppStore((s) => s.cancelExport);
   const dismissExportModal = useAppStore((s) => s.dismissExportModal);
   const openFolder = useAppStore((s) => s.openFolder);
+  const openUploadModal = useAppStore((s) => s.openUploadModal);
 
   const [cancelling, setCancelling] = useState(false);
 
@@ -68,6 +70,12 @@ export function ExportProgressModal() {
     }
   };
 
+  const handleOneClickUpload = () => {
+    const outputPath = exportJob.output_path;
+    dismissExportModal();
+    void openUploadModal(outputPath);
+  };
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
@@ -76,7 +84,7 @@ export function ExportProgressModal() {
       aria-labelledby="export-progress-modal-title"
       data-testid="export-progress-modal"
     >
-      <div className="w-full max-w-md rounded-xl border border-white/10 bg-[#14171F] shadow-2xl overflow-hidden text-slate-100">
+      <div className="w-full max-w-lg rounded-xl border border-white/10 bg-[#14171F] shadow-2xl overflow-hidden text-slate-100">
         {/* Header */}
         <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -193,7 +201,7 @@ export function ExportProgressModal() {
                 <div className="h-full w-full rounded-full bg-[#22C55E]" />
               </div>
               <p className="text-xs text-emerald-300/90">
-                视频已成功合成并保存至导出目录，可直接定位文件或打开目录查看。
+                视频已成功合成并保存至导出目录，可直接定位文件、打开目录或一键上传。
               </p>
             </div>
           )}
@@ -217,7 +225,7 @@ export function ExportProgressModal() {
         </div>
 
         {/* Footer actions */}
-        <div className="flex items-center justify-end gap-2 border-t border-white/8 bg-[#0F1116]/60 px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/8 bg-[#0F1116]/60 px-5 py-3.5">
           {isRunning && (
             <button
               type="button"
@@ -252,8 +260,16 @@ export function ExportProgressModal() {
               </button>
               <button
                 type="button"
+                onClick={handleOneClickUpload}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] px-3.5 py-1.5 text-xs font-semibold text-[#0F1116] hover:bg-[#FFB63D] shadow-[0_0_16px_rgba(245,166,35,0.2)] transition-colors cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                一键上传
+              </button>
+              <button
+                type="button"
                 onClick={dismissExportModal}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] px-4 py-1.5 text-xs font-semibold text-[#0F1116] hover:bg-[#FFB63D] transition-colors cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-[#1E222D] px-3.5 py-1.5 text-xs font-medium text-slate-100 hover:border-white/25 hover:bg-[#262B38] transition-colors cursor-pointer"
               >
                 完成
               </button>

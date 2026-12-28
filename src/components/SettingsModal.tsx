@@ -1,15 +1,24 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import QRCode from 'qrcode';
 import {
   AlertCircle,
+  AlertTriangle,
   Check,
   FolderOpen,
   HardDrive,
   Image as ImageIcon,
   Keyboard,
+  Loader2,
+  LogIn,
+  LogOut,
+  Puzzle,
+  QrCode,
+  RefreshCw,
   RotateCcw,
   Save,
   Scissors,
   Settings,
+  ShieldAlert,
   Stamp,
   Type,
   Video,
@@ -22,6 +31,9 @@ import type {
   CaptureMode,
   EventWindow,
   EventWindowsConfig,
+  FieldSchema,
+  PluginCategory,
+  PluginManifest,
   RecordResolution,
   WatermarkConfig,
   WatermarkMode,
@@ -33,7 +45,7 @@ export interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTab = 'storage' | 'events' | 'recording' | 'watermark';
+type SettingsTab = 'storage' | 'events' | 'recording' | 'watermark' | 'plugins';
 type EventWindowKey = keyof EventWindowsConfig;
 
 const TABS: Array<{ id: SettingsTab; label: string; icon: typeof HardDrive }> = [
@@ -41,6 +53,7 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: typeof HardDrive }> = 
   { id: 'events', label: '事件与粗剪', icon: Scissors },
   { id: 'recording', label: '录制与热键', icon: Video },
   { id: 'watermark', label: '自定义水印', icon: Stamp },
+  { id: 'plugins', label: '上传插件', icon: Puzzle },
 ];
 
 const EVENT_ROWS: Array<{
@@ -102,7 +115,181 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       manual: { ...cfg.event_windows.manual },
     },
     watermark: { ...cfg.watermark },
+    plugins: {
+      ephemeral_auth_on_exit: cfg.plugins?.ephemeral_auth_on_exit ?? false,
+      last_plugin_id: cfg.plugins?.last_plugin_id ?? null,
+    },
   };
+}
+
+function getPluginCategoryMeta(category: PluginCategory): {
+  label: string;
+  className: string;
+} {
+  switch (category) {
+    case 'cloud_drive':
+      return {
+        label: '网盘',
+        className: 'bg-sky-500/15 text-sky-300 border-sky-500/25',
+      };
+    case 'social':
+      return {
+        label: '视频平台',
+        className: 'bg-[#F5A623]/15 text-[#F5A623] border-[#F5A623]/25',
+      };
+    case 'assistant':
+      return {
+        label: '发布助手',
+        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/25',
+      };
+    default:
+      return {
+        label: category,
+        className: 'bg-white/8 text-slate-300 border-white/10',
+      };
+  }
+}
+
+function buildInitialLoginValues(fields: FieldSchema[]): Record<string, unknown> {
+  const values: Record<string, unknown> = {};
+  for (const field of fields) {
+    if (field.default !== undefined && field.default !== null) {
+      if (field.type === 'tags' && Array.isArray(field.default)) {
+        values[field.key] = field.default.map((item) => String(item)).join(',');
+      } else {
+        values[field.key] = field.default;
+      }
+    } else if (field.type === 'checkbox') {
+      values[field.key] = false;
+    } else if (field.type === 'select') {
+      values[field.key] = field.options?.[0]?.value ?? '';
+    } else {
+      values[field.key] = '';
+    }
+  }
+  return values;
+}
+
+function hasFilledCookieField(
+  fields: FieldSchema[],
+  values: Record<string, unknown>,
+): boolean {
+  return fields.some((field) => {
+    if (!field.key.toLowerCase().includes('cookie')) return false;
+    const raw = values[field.key];
+    return typeof raw === 'string' && raw.trim().length > 0;
+  });
+}
+
+function getQrStatusText(status: string | null, message: string | null): string {
+  if (message && message.trim().length > 0) {
+    return message;
+  }
+  switch (status) {
+    case 'waiting':
+      return '请使用手机 App 扫描二维码';
+    case 'scanned':
+      return '已扫码，请在手机端确认登录';
+    case 'confirmed':
+      return '已确认，正在完成账号绑定...';
+    case 'expired':
+      return '二维码已过期，请重新发起扫码';
+    case 'cancelled':
+      return '已取消扫码';
+    default:
+      return '等待扫码...';
+  }
+}
+
+function PluginLoginFieldInput({
+  pluginId,
+  field,
+  value,
+  disabled,
+  onChange,
+}: {
+  pluginId: string;
+  field: FieldSchema;
+  value: unknown;
+  disabled: boolean;
+  onChange: (next: unknown) => void;
+}) {
+  const inputId = `plugin-login-${pluginId}-${field.key}`;
+
+  if (field.type === 'checkbox') {
+    return (
+      <label
+        htmlFor={inputId}
+        className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer select-none"
+      >
+        <input
+          id={inputId}
+          type="checkbox"
+          checked={Boolean(value)}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.checked)}
+          className="h-3.5 w-3.5 rounded border-white/20 bg-[#0F1116] accent-[#F5A623] disabled:opacity-50"
+        />
+        <span>{field.label}</span>
+      </label>
+    );
+  }
+
+  return (
+    <div className="space-y-1">
+      <label htmlFor={inputId} className="block text-xs font-medium text-slate-300">
+        {field.label}
+        {field.required && <span className="text-[#F5A623] ml-1">*</span>}
+      </label>
+      {field.type === 'select' ? (
+        <select
+          id={inputId}
+          value={String(value ?? '')}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none disabled:opacity-50"
+        >
+          {(field.options ?? []).map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
+            </option>
+          ))}
+        </select>
+      ) : field.type === 'textarea' ? (
+        <textarea
+          id={inputId}
+          rows={3}
+          value={String(value ?? '')}
+          placeholder={field.placeholder ?? undefined}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none disabled:opacity-50"
+        />
+      ) : field.type === 'number' ? (
+        <input
+          id={inputId}
+          type="number"
+          value={value === null || value === undefined ? '' : String(value)}
+          placeholder={field.placeholder ?? undefined}
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm tabular-nums text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none disabled:opacity-50"
+        />
+      ) : (
+        <input
+          id={inputId}
+          type={field.type === 'password' ? 'password' : 'text'}
+          value={String(value ?? '')}
+          placeholder={
+            field.placeholder ?? (field.type === 'tags' ? '多个标签用逗号分隔' : undefined)
+          }
+          disabled={disabled}
+          onChange={(e) => onChange(e.target.value)}
+          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none disabled:opacity-50"
+        />
+      )}
+    </div>
+  );
 }
 
 function clampInt(raw: string, min: number, max: number, fallback: number): number {
@@ -187,6 +374,16 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const appSemver = useAppStore((s) => s.appSemver);
   const saveConfig = useAppStore((s) => s.saveConfig);
   const copyWatermarkToPortable = useAppStore((s) => s.copyWatermarkToPortable);
+  const plugins = useAppStore((s) => s.plugins);
+  const pluginWarnings = useAppStore((s) => s.pluginWarnings);
+  const pluginAuth = useAppStore((s) => s.pluginAuth);
+  const activeQr = useAppStore((s) => s.activeQr);
+  const refreshPlugins = useAppStore((s) => s.refreshPlugins);
+  const checkPluginAuth = useAppStore((s) => s.checkPluginAuth);
+  const loginPlugin = useAppStore((s) => s.loginPlugin);
+  const cancelPluginLogin = useAppStore((s) => s.cancelPluginLogin);
+  const logoutPlugin = useAppStore((s) => s.logoutPlugin);
+  const openFolder = useAppStore((s) => s.openFolder);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('storage');
   const [draft, setDraft] = useState<AppConfig | null>(() =>
@@ -198,13 +395,98 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Plugin tab UI state
+  const [refreshingPlugins, setRefreshingPlugins] = useState(false);
+  const [expandedPluginId, setExpandedPluginId] = useState<string | null>(null);
+  const [loginValues, setLoginValues] = useState<Record<string, unknown>>({});
+  const [loggingInPluginId, setLoggingInPluginId] = useState<string | null>(null);
+  const [loggingOutPluginId, setLoggingOutPluginId] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [qrPreview, setQrPreview] = useState<{
+    pluginId: string;
+    qrContent: string;
+    dataUrl: string;
+  } | null>(null);
+
+  const checkedAuthIdsRef = useRef<Set<string>>(new Set());
+  const loggingInRef = useRef<string | null>(null);
+  const loginAttemptIdRef = useRef(0);
+
+  const activeQrPluginId = activeQr?.plugin_id ?? null;
+  const activeQrContent = activeQr?.qr_content ?? null;
+
+  useEffect(() => {
+    loggingInRef.current = loggingInPluginId;
+  }, [loggingInPluginId]);
+
   useEffect(() => {
     if (isOpen && config) {
       setDraft(cloneConfig(config));
       setPickedLocalImage(null);
       setErrorMsg(null);
+    } else if (!isOpen) {
+      checkedAuthIdsRef.current.clear();
+      loginAttemptIdRef.current += 1;
+      if (loggingInRef.current) {
+        void cancelPluginLogin(loggingInRef.current);
+      }
+      setExpandedPluginId(null);
+      setLoggingInPluginId(null);
+      setLoggingOutPluginId(null);
+      setLoginError(null);
+      setQrPreview(null);
     }
-  }, [isOpen, config]);
+  }, [isOpen, config, cancelPluginLogin]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'plugins') return;
+    for (const plugin of plugins) {
+      if (
+        plugin.auth.mode !== 'none' &&
+        !(plugin.id in pluginAuth) &&
+        !checkedAuthIdsRef.current.has(plugin.id)
+      ) {
+        checkedAuthIdsRef.current.add(plugin.id);
+        void checkPluginAuth(plugin.id);
+      }
+    }
+  }, [isOpen, activeTab, plugins, pluginAuth, checkPluginAuth]);
+
+  useEffect(() => {
+    if (!isOpen || !expandedPluginId || activeQrPluginId !== expandedPluginId) {
+      setQrPreview(null);
+      return;
+    }
+    if (!activeQrContent) {
+      setQrPreview((prev) =>
+        prev && prev.pluginId === expandedPluginId ? prev : null,
+      );
+      return;
+    }
+
+    let cancelled = false;
+    setQrPreview(null);
+
+    void QRCode.toDataURL(activeQrContent, { width: 200, margin: 2 })
+      .then((dataUrl) => {
+        if (!cancelled) {
+          setQrPreview({
+            pluginId: expandedPluginId,
+            qrContent: activeQrContent,
+            dataUrl,
+          });
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setLoginError('二维码渲染失败，请重试');
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, expandedPluginId, activeQrPluginId, activeQrContent]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -316,6 +598,134 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     }
   };
 
+  const handleRefreshPlugins = async () => {
+    setRefreshingPlugins(true);
+    checkedAuthIdsRef.current.clear();
+    try {
+      await refreshPlugins();
+      const refreshed = useAppStore.getState().plugins;
+      await Promise.all(
+        refreshed
+          .filter((p) => p.auth.mode !== 'none')
+          .map((p) => {
+            checkedAuthIdsRef.current.add(p.id);
+            return checkPluginAuth(p.id);
+          }),
+      );
+    } finally {
+      setRefreshingPlugins(false);
+    }
+  };
+
+  const handleCancelLoginDrawer = async (pluginId: string) => {
+    loginAttemptIdRef.current += 1;
+    const shouldCancel = loggingInRef.current === pluginId;
+    setExpandedPluginId((curr) => (curr === pluginId ? null : curr));
+    setLoggingInPluginId((curr) => (curr === pluginId ? null : curr));
+    setLoginError(null);
+    setQrPreview(null);
+    if (shouldCancel) {
+      await cancelPluginLogin(pluginId);
+    }
+  };
+
+  const handleToggleLoginDrawer = (plugin: PluginManifest) => {
+    if (expandedPluginId === plugin.id) {
+      void handleCancelLoginDrawer(plugin.id);
+      return;
+    }
+    loginAttemptIdRef.current += 1;
+    if (loggingInRef.current && loggingInRef.current !== plugin.id) {
+      void cancelPluginLogin(loggingInRef.current);
+      setLoggingInPluginId(null);
+    }
+    setExpandedPluginId(plugin.id);
+    setLoginValues(buildInitialLoginValues(plugin.auth.login_fields));
+    setLoginError(null);
+    setQrPreview(null);
+  };
+
+  const handleSubmitPluginLogin = async (plugin: PluginManifest) => {
+    const payload: Record<string, unknown> = {};
+    for (const field of plugin.auth.login_fields) {
+      const raw = loginValues[field.key];
+      if (field.type === 'checkbox') {
+        payload[field.key] = Boolean(raw);
+        continue;
+      }
+      if (field.type === 'number') {
+        const str = raw === null || raw === undefined ? '' : String(raw).trim();
+        if (field.required && str.length === 0) {
+          setLoginError(`请填写必填项：${field.label}`);
+          return;
+        }
+        if (str.length > 0) {
+          const parsed = Number(str);
+          if (Number.isNaN(parsed)) {
+            setLoginError(`请输入有效数字：${field.label}`);
+            return;
+          }
+          payload[field.key] = parsed;
+        }
+        continue;
+      }
+      if (field.type === 'tags') {
+        const tags = Array.isArray(raw)
+          ? raw.map((item) => String(item).trim()).filter(Boolean)
+          : String(raw ?? '')
+              .split(/[,，]/)
+              .map((item) => item.trim())
+              .filter(Boolean);
+        if (field.required && tags.length === 0) {
+          setLoginError(`请填写必填项：${field.label}`);
+          return;
+        }
+        payload[field.key] = tags.join(',');
+        continue;
+      }
+      const str = typeof raw === 'string' ? raw : raw == null ? '' : String(raw);
+      const trimmed = str.trim();
+      if (field.required && trimmed.length === 0) {
+        setLoginError(`请填写必填项：${field.label}`);
+        return;
+      }
+      payload[field.key] = field.type === 'password' ? str : trimmed;
+    }
+
+    const attemptId = ++loginAttemptIdRef.current;
+    setLoginError(null);
+    setQrPreview(null);
+    setLoggingInPluginId(plugin.id);
+    try {
+      const result = await loginPlugin(plugin.id, payload);
+      if (loginAttemptIdRef.current !== attemptId) return;
+      const latestAuth = result ?? useAppStore.getState().pluginAuth[plugin.id] ?? null;
+      if (latestAuth?.logged_in) {
+        setExpandedPluginId(null);
+        setQrPreview(null);
+        setLoginError(null);
+      } else {
+        setLoginError(latestAuth?.message || '账号绑定未完成，请检查输入或重试');
+      }
+    } catch (err) {
+      if (loginAttemptIdRef.current !== attemptId) return;
+      setLoginError(err instanceof Error ? err.message : '账号绑定失败，请重试');
+    } finally {
+      if (loginAttemptIdRef.current === attemptId) {
+        setLoggingInPluginId((curr) => (curr === plugin.id ? null : curr));
+      }
+    }
+  };
+
+  const handleLogoutPlugin = async (pluginId: string) => {
+    setLoggingOutPluginId(pluginId);
+    try {
+      await logoutPlugin(pluginId);
+    } finally {
+      setLoggingOutPluginId((curr) => (curr === pluginId ? null : curr));
+    }
+  };
+
   const handleSave = async () => {
     setSaving(true);
     setErrorMsg(null);
@@ -332,6 +742,10 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
           ...activeDraft.watermark,
           font_path: activeDraft.watermark.font_path?.trim() || null,
           image_path: activeDraft.watermark.image_path?.trim() || null,
+        },
+        plugins: {
+          ephemeral_auth_on_exit: Boolean(activeDraft.plugins?.ephemeral_auth_on_exit),
+          last_plugin_id: activeDraft.plugins?.last_plugin_id ?? null,
         },
       };
       await saveConfig(sanitized);
@@ -362,8 +776,8 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     }
   })();
 
-  const displayVersion = appDisplayVersion || 'alpha0.1';
-  const semver = appSemver || '0.1.0-alpha.1';
+  const displayVersion = appDisplayVersion || 'alpha0.2';
+  const semver = appSemver || '0.2.0-alpha.2';
 
   return (
     <div
@@ -402,7 +816,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
           </button>
         </div>
 
-        {/* 4-Tab Bar */}
+        {/* 5-Tab Bar */}
         <div
           role="tablist"
           aria-label="设置分类"
@@ -1405,6 +1819,325 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                   </div>
                 </div>
               </aside>
+            </div>
+          )}
+
+          {/* Tab 5: 上传插件 */}
+          {activeTab === 'plugins' && (
+            <div className="space-y-4">
+              {/* Top Action Bar */}
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h3 className="text-sm font-semibold text-white">外置上传插件</h3>
+                  <p className="text-xs text-slate-400 mt-0.5 font-mono truncate">
+                    插件目录：{paths?.plugins_dir ?? './plugins'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshPlugins()}
+                    disabled={refreshingPlugins}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingPlugins ? 'animate-spin' : ''}`}
+                    />
+                    <span>{refreshingPlugins ? '刷新中...' : '刷新插件列表'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void openFolder('plugins')}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span>打开 ./plugins/ 目录</span>
+                  </button>
+                </div>
+              </section>
+
+              {/* Invalid Manifest Warnings */}
+              {pluginWarnings.length > 0 && (
+                <section
+                  role="status"
+                  className="rounded-lg border border-[#F5A623]/30 bg-[#F5A623]/10 p-3.5 space-y-1.5"
+                >
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[#F5A623]">
+                    <AlertTriangle className="h-4 w-4 shrink-0" />
+                    <span>发现 {pluginWarnings.length} 条插件清单告警</span>
+                  </div>
+                  <ul className="list-disc pl-5 space-y-1 text-xs text-amber-200/90">
+                    {pluginWarnings.map((warning, idx) => (
+                      <li key={`${idx}-${warning}`} className="break-all">
+                        {warning}
+                      </li>
+                    ))}
+                  </ul>
+                </section>
+              )}
+
+              {/* Discovered Plugins or Empty State */}
+              {plugins.length === 0 ? (
+                <section className="rounded-lg bg-[#181B23] border border-white/8 p-6 text-center space-y-3">
+                  <div className="mx-auto h-10 w-10 rounded-xl bg-[#F5A623]/12 border border-[#F5A623]/25 flex items-center justify-center text-[#F5A623]">
+                    <Puzzle className="h-5 w-5" />
+                  </div>
+                  <div className="space-y-1.5 max-w-xl mx-auto">
+                    <h4 className="text-sm font-semibold text-white">尚未检测到上传插件</h4>
+                    <p className="text-xs text-slate-400 leading-relaxed">
+                      PUBGAutoRec 本体保持零登录、纯离线。如需一键上传至 115 网盘、B 站、WebDAV /
+                      OpenList 或使用抖音发布助手，请下载官方插件包{' '}
+                      <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-[#F5A623]">
+                        PUBGAutoRec-plugins-alpha0.2-win-x64.zip
+                      </code>{' '}
+                      并解压合并至程序根目录{' '}
+                      <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-slate-200">
+                        ./plugins/
+                      </code>{' '}
+                      ，随后点击上方「刷新插件列表」。也可参考{' '}
+                      <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-slate-200">
+                        docs/PLUGIN_PROTOCOL.md
+                      </code>{' '}
+                      开发自定义插件。
+                    </p>
+                  </div>
+                </section>
+              ) : (
+                <div className="space-y-3">
+                  {plugins.map((plugin) => {
+                    const category = getPluginCategoryMeta(plugin.category);
+                    const auth = pluginAuth[plugin.id];
+                    const isNoAuth = plugin.auth.mode === 'none';
+                    const isLoggedIn = !isNoAuth && Boolean(auth?.logged_in);
+                    const isExpanded = expandedPluginId === plugin.id;
+                    const isLoggingIn = loggingInPluginId === plugin.id;
+                    const isLoggingOut = loggingOutPluginId === plugin.id;
+                    const activeQrForPlugin =
+                      activeQr !== null && activeQr.plugin_id === plugin.id
+                        ? activeQr
+                        : null;
+                    const qrPreviewForPlugin =
+                      qrPreview !== null && qrPreview.pluginId === plugin.id
+                        ? qrPreview
+                        : null;
+                    const showQrPanel =
+                      isExpanded &&
+                      (activeQrForPlugin !== null || qrPreviewForPlugin !== null);
+                    const isQrAction =
+                      plugin.auth.mode === 'qr' ||
+                      (plugin.auth.mode === 'qr_or_cookie' &&
+                        !hasFilledCookieField(plugin.auth.login_fields, loginValues));
+
+                    return (
+                      <article
+                        key={plugin.id}
+                        data-testid={`plugin-card-${plugin.id}`}
+                        className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 flex-1 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <h4 className="text-sm font-semibold text-white">{plugin.name}</h4>
+                              <span className="rounded bg-white/6 px-1.5 py-0.5 text-[11px] font-mono text-slate-300">
+                                v{plugin.version}
+                              </span>
+                              <span
+                                className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${category.className}`}
+                              >
+                                {category.label}
+                              </span>
+                            </div>
+                            <p className="text-xs text-slate-400 leading-relaxed">
+                              {plugin.description}
+                            </p>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                            <div className="inline-flex items-center gap-1.5 rounded-full border border-white/8 bg-[#14171F] px-2.5 py-1 text-xs">
+                              <span
+                                className={`h-2 w-2 rounded-full ${
+                                  isNoAuth || isLoggedIn ? 'bg-[#22C55E]' : 'bg-slate-500'
+                                }`}
+                              />
+                              <span
+                                className={
+                                  isNoAuth || isLoggedIn ? 'text-slate-100' : 'text-slate-400'
+                                }
+                              >
+                                {isNoAuth
+                                  ? '免登录'
+                                  : isLoggedIn
+                                    ? auth?.account_name || '已绑定'
+                                    : '未绑定'}
+                              </span>
+                            </div>
+
+                            {!isNoAuth && (
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={isLoggingOut}
+                                  onClick={() => handleToggleLoginDrawer(plugin)}
+                                  className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${
+                                    isExpanded
+                                      ? 'border-[#F5A623] bg-[#F5A623]/15 text-[#F5A623]'
+                                      : 'border-white/12 bg-[#14171F] text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623]'
+                                  }`}
+                                >
+                                  <LogIn className="h-3.5 w-3.5" />
+                                  <span>{isLoggedIn ? '重登' : '绑定账号'}</span>
+                                </button>
+                                {isLoggedIn && (
+                                  <button
+                                    type="button"
+                                    disabled={isLoggingIn || isLoggingOut}
+                                    onClick={() => void handleLogoutPlugin(plugin.id)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-[#14171F] px-2.5 py-1.5 text-xs font-medium text-slate-300 hover:border-red-500/40 hover:text-red-300 transition-colors disabled:opacity-50"
+                                  >
+                                    <LogOut className="h-3.5 w-3.5" />
+                                    <span>{isLoggingOut ? '解绑中...' : '解绑'}</span>
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Inline Login Drawer */}
+                        {!isNoAuth && isExpanded && (
+                          <div
+                            data-testid={`plugin-login-drawer-${plugin.id}`}
+                            className="rounded-lg border border-white/10 bg-[#14171F] p-3.5 space-y-3"
+                          >
+                            {plugin.auth.login_fields.length > 0 && (
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                {plugin.auth.login_fields.map((field) => (
+                                  <PluginLoginFieldInput
+                                    key={field.key}
+                                    pluginId={plugin.id}
+                                    field={field}
+                                    value={loginValues[field.key]}
+                                    disabled={isLoggingIn}
+                                    onChange={(nextVal) =>
+                                      setLoginValues((prev) => ({
+                                        ...prev,
+                                        [field.key]: nextVal,
+                                      }))
+                                    }
+                                  />
+                                ))}
+                              </div>
+                            )}
+
+                            {showQrPanel && (
+                              <div className="flex flex-col sm:flex-row items-center gap-4 rounded-lg border border-white/8 bg-[#0F1116] p-3.5">
+                                {qrPreviewForPlugin ? (
+                                  <img
+                                    src={qrPreviewForPlugin.dataUrl}
+                                    alt="登录二维码"
+                                    className="h-40 w-40 rounded-lg bg-white p-1.5 shrink-0"
+                                  />
+                                ) : (
+                                  <div className="h-40 w-40 rounded-lg border border-white/10 bg-[#14171F] flex flex-col items-center justify-center gap-2 text-xs text-slate-400 shrink-0">
+                                    <Loader2 className="h-5 w-5 animate-spin text-[#F5A623]" />
+                                    <span>生成二维码...</span>
+                                  </div>
+                                )}
+                                <div className="space-y-1.5 text-center sm:text-left">
+                                  <div className="inline-flex items-center gap-1.5 text-xs font-medium text-[#F5A623]">
+                                    <QrCode className="h-3.5 w-3.5" />
+                                    <span>
+                                      {activeQrForPlugin?.hint ||
+                                        `请使用 ${plugin.name} 扫描二维码`}
+                                    </span>
+                                  </div>
+                                  <p className="text-xs text-slate-300">
+                                    {getQrStatusText(
+                                      activeQrForPlugin?.status ?? null,
+                                      activeQrForPlugin?.message ?? null,
+                                    )}
+                                  </p>
+                                  {activeQrForPlugin?.expires_in_sec != null && (
+                                    <p className="text-[11px] text-slate-500">
+                                      有效期约 {activeQrForPlugin.expires_in_sec} 秒
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {loginError && (
+                              <div
+                                role="alert"
+                                className="flex items-center gap-1.5 text-xs text-red-400"
+                              >
+                                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                                <span>{loginError}</span>
+                              </div>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => void handleCancelLoginDrawer(plugin.id)}
+                                className="rounded-lg border border-white/10 bg-[#181B23] px-3 py-1.5 text-xs font-medium text-slate-300 hover:text-white hover:border-white/20 transition-colors"
+                              >
+                                取消
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isLoggingIn}
+                                onClick={() => void handleSubmitPluginLogin(plugin)}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] hover:bg-[#f6b13c] px-3.5 py-1.5 text-xs font-semibold text-[#0F1116] transition-colors disabled:opacity-50"
+                              >
+                                {isLoggingIn ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : isQrAction ? (
+                                  <QrCode className="h-3.5 w-3.5" />
+                                ) : (
+                                  <LogIn className="h-3.5 w-3.5" />
+                                )}
+                                <span>
+                                  {isLoggingIn
+                                    ? isQrAction
+                                      ? '等待扫码中...'
+                                      : '绑定中...'
+                                    : isQrAction
+                                      ? '扫码绑定'
+                                      : '确认绑定'}
+                                </span>
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Prominent Netcafe Safety Section */}
+              <section className="rounded-lg bg-[#181B23] border border-[#F5A623]/25 p-4 space-y-3">
+                <div className="flex items-center gap-2">
+                  <ShieldAlert className="h-4 w-4 text-[#F5A623] shrink-0" />
+                  <h3 className="text-sm font-semibold text-white">网吧安全隔离（下机即焚）</h3>
+                </div>
+                <ToggleRow
+                  id="cfg-ephemeral-auth-on-exit"
+                  label="退出软件时自动清空所有插件登录凭证（下机即焚）"
+                  description="网吧公用机推荐开启：开启后，插件登录凭证仅保存在系统临时目录，永不写入 U 盘或 ./plugins/ 目录，关闭软件时自动清空；服务器地址、目录等非敏感配置仍会保留。"
+                  checked={activeDraft.plugins.ephemeral_auth_on_exit}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      plugins: {
+                        ...prev.plugins,
+                        ephemeral_auth_on_exit: checked,
+                      },
+                    }))
+                  }
+                />
+              </section>
             </div>
           )}
         </div>

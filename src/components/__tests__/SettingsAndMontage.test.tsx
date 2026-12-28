@@ -1,5 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 const mockIpc = vi.hoisted(() => ({
@@ -23,6 +23,16 @@ const mockIpc = vi.hoisted(() => ({
   pickDirectory: vi.fn(),
   pickImageFile: vi.fn(),
   subscribeEvents: vi.fn(),
+  listPlugins: vi.fn(),
+  pluginAuthStatus: vi.fn(),
+  pluginAuthLogin: vi.fn(),
+  cancelPluginAuth: vi.fn(),
+  pluginAuthLogout: vi.fn(),
+  startUpload: vi.fn(),
+  cancelUpload: vi.fn(),
+  getExportMeta: vi.fn(),
+  confirmExitCancelUploads: vi.fn(),
+  openExternalUrl: vi.fn(),
 }));
 
 vi.mock('@/lib/ipc', async (importOriginal) => {
@@ -34,11 +44,24 @@ vi.mock('@/lib/ipc', async (importOriginal) => {
   };
 });
 
+vi.mock('qrcode', () => ({
+  default: {
+    toDataURL: vi.fn().mockResolvedValue('data:image/png;base64,MOCK_QR'),
+  },
+}));
+
+import QRCode from 'qrcode';
 import { DEFAULT_APP_CONFIG } from '@/lib/ipc';
 import { INITIAL_STORE_STATE, useAppStore } from '@/store/useAppStore';
 import { SettingsModal } from '@/components/SettingsModal';
 import { MontageView } from '@/components/MontageView';
-import type { AppConfig, MatchManifest, ResolvedPaths } from '@/types/ipc';
+import type {
+  AppConfig,
+  MatchManifest,
+  PluginAuthResult,
+  PluginManifest,
+  ResolvedPaths,
+} from '@/types/ipc';
 
 function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const base = structuredClone(DEFAULT_APP_CONFIG);
@@ -53,6 +76,10 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
       ...base.watermark,
       ...(overrides.watermark ?? {}),
     },
+    plugins: {
+      ...(base.plugins ?? { ephemeral_auth_on_exit: false, last_plugin_id: null }),
+      ...(overrides.plugins ?? {}),
+    },
   };
 }
 
@@ -64,6 +91,7 @@ function makePaths(overrides: Partial<ResolvedPaths> = {}): ResolvedPaths {
     export_dir: 'D:\\PUBGAutoRec\\exports',
     demos_dir: 'C:\\Users\\Netcafe\\AppData\\Local\\TslGame\\Saved\\Demos',
     watermark_image: null,
+    plugins_dir: 'D:\\PUBGAutoRec\\plugins',
     ...overrides,
   };
 }
@@ -167,6 +195,80 @@ beforeAll(() => {
   });
 });
 
+function makeSamplePlugins(): PluginManifest[] {
+  return [
+    {
+      api_version: 1,
+      id: 'pan115',
+      name: '115 网盘',
+      version: '0.2.0',
+      category: 'cloud_drive',
+      description: '扫码直连 115 网盘，支持秒传与阿里云 OSS 分片直传',
+      runtime: 'native',
+      entry: { windows: 'pan115-uploader.exe', unix: 'pan115-uploader' },
+      args: [],
+      auth: {
+        mode: 'qr_or_cookie',
+        login_fields: [
+          {
+            key: 'login_app',
+            label: '扫码终端（防互踢）',
+            type: 'select',
+            default: 'alipaymini',
+            options: [
+              { value: 'alipaymini', label: '支付宝小程序' },
+              { value: 'tv', label: 'TV 端' },
+            ],
+          },
+          {
+            key: 'cookie_override',
+            label: '或直接粘贴 Cookie（可选）',
+            type: 'password',
+            required: false,
+            placeholder: 'UID=...; CID=...',
+          },
+        ],
+      },
+      upload_fields: [],
+      capabilities: { supports_progress: true, supports_cancel: true },
+    },
+    {
+      api_version: 1,
+      id: 'bilibili',
+      name: 'B 站投稿',
+      version: '0.2.0',
+      category: 'social',
+      description: 'TV 端扫码登录 + upos 多线路分片直传',
+      runtime: 'native',
+      entry: { windows: 'bilibili-uploader.exe', unix: 'bilibili-uploader' },
+      args: [],
+      auth: {
+        mode: 'qr',
+        login_fields: [],
+      },
+      upload_fields: [],
+      capabilities: { supports_progress: true, supports_cancel: true },
+    },
+    {
+      api_version: 1,
+      id: 'douyin-assist',
+      name: '抖音发布助手',
+      version: '0.2.0',
+      category: 'assistant',
+      description: '一键复制标题与话题，打开创作者发布页并高亮定位成片',
+      runtime: 'native',
+      entry: { windows: 'douyin-assist.exe', unix: 'douyin-assist' },
+      args: [],
+      auth: {
+        mode: 'none',
+        login_fields: [],
+      },
+      upload_fields: [],
+      capabilities: { supports_progress: false, supports_cancel: false },
+    },
+  ];
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
 
@@ -185,10 +287,33 @@ beforeEach(() => {
     output_path: 'D:\\PUBGAutoRec\\exports\\PUBGAutoRec_2026-12-28_Montage.mp4',
   });
   mockIpc.subscribeEvents.mockResolvedValue(() => {});
+  mockIpc.openFolder.mockResolvedValue(undefined);
+  mockIpc.listPlugins.mockResolvedValue({ plugins: [], warnings: [] });
+  mockIpc.pluginAuthStatus.mockImplementation(async (pluginId: string) => ({
+    plugin_id: pluginId,
+    logged_in: false,
+    account_name: null,
+    message: null,
+  }));
+  mockIpc.pluginAuthLogin.mockImplementation(async (pluginId: string) => ({
+    plugin_id: pluginId,
+    logged_in: true,
+    account_name: '测试账号',
+    message: '绑定成功',
+  }));
+  mockIpc.cancelPluginAuth.mockResolvedValue(undefined);
+  mockIpc.pluginAuthLogout.mockImplementation(async (pluginId: string) => ({
+    plugin_id: pluginId,
+    logged_in: false,
+    account_name: null,
+    message: '已清除凭证',
+  }));
 
   useAppStore.setState({
     ...structuredClone(INITIAL_STORE_STATE),
     initialized: true,
+    appDisplayVersion: 'alpha0.2',
+    appSemver: '0.2.0-alpha.2',
     config: defaultConfig,
     paths: defaultPaths,
     matches: [],
@@ -217,8 +342,8 @@ describe('SettingsModal', () => {
 
     render(<SettingsModal isOpen={true} onClose={onClose} />);
 
-    // Version badge in footer matches alpha0.1 (0.1.0-alpha.1)
-    expect(screen.getByText('PUBGAutoRec alpha0.1 (0.1.0-alpha.1)')).toBeInTheDocument();
+    // Version badge in footer matches alpha0.2 (0.2.0-alpha.2)
+    expect(screen.getByText('PUBGAutoRec alpha0.2 (0.2.0-alpha.2)')).toBeInTheDocument();
 
     // Switch to 自定义水印 tab
     await user.click(screen.getByRole('tab', { name: /自定义水印/ }));
@@ -362,6 +487,364 @@ describe('SettingsModal', () => {
     expect(savedArg.merge_gap_sec).toBe(30);
     expect(savedArg.capture_mode).toBe('display');
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('displays discovered plugins, actions, QR inline drawer, and saves ephemeral_auth_on_exit in 上传插件 tab', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const samplePlugins = makeSamplePlugins();
+
+    mockIpc.listPlugins.mockResolvedValue({
+      plugins: samplePlugins.map((manifest) => ({
+        manifest,
+        dir: `D:\\PUBGAutoRec\\plugins\\${manifest.id}`,
+        entry_path: `D:\\PUBGAutoRec\\plugins\\${manifest.id}\\${manifest.entry.windows}`,
+      })),
+      warnings: ['broken-plugin: 缺少必需字段 api_version'],
+    });
+    mockIpc.pluginAuthStatus.mockImplementation(async (pluginId: string) =>
+      pluginId === 'pan115'
+        ? {
+            plugin_id: 'pan115',
+            logged_in: true,
+            account_name: '115用户_9527',
+            message: '登录有效',
+          }
+        : {
+            plugin_id: pluginId,
+            logged_in: false,
+            account_name: null,
+            message: null,
+          },
+    );
+
+    useAppStore.setState({
+      plugins: samplePlugins,
+      pluginWarnings: ['broken-plugin: 缺少必需字段 api_version'],
+      pluginAuth: {
+        pan115: {
+          plugin_id: 'pan115',
+          logged_in: true,
+          account_name: '115用户_9527',
+          message: '登录有效',
+        },
+        bilibili: {
+          plugin_id: 'bilibili',
+          logged_in: false,
+          account_name: null,
+          message: null,
+        },
+      },
+    });
+
+    render(<SettingsModal isOpen={true} onClose={onClose} />);
+
+    // Click 5th tab 上传插件
+    await user.click(screen.getByRole('tab', { name: /上传插件/ }));
+
+    // Top bar: plugins_dir hint + refresh & open folder buttons
+    expect(screen.getByText(/D:\\PUBGAutoRec\\plugins/)).toBeInTheDocument();
+    const refreshBtn = screen.getByRole('button', { name: /刷新插件列表/ });
+    const openDirBtn = screen.getByRole('button', { name: /打开 \.\/plugins\/ 目录/ });
+    expect(refreshBtn).toBeInTheDocument();
+    expect(openDirBtn).toBeInTheDocument();
+
+    // Manifest warning box renders
+    expect(screen.getByText(/broken-plugin: 缺少必需字段 api_version/)).toBeInTheDocument();
+
+    // Verify all 3 discovered plugin cards render with badges & auth statuses
+    const pan115Card = screen.getByTestId('plugin-card-pan115');
+    expect(within(pan115Card).getByText('115 网盘')).toBeInTheDocument();
+    expect(within(pan115Card).getByText('v0.2.0')).toBeInTheDocument();
+    expect(within(pan115Card).getByText('网盘')).toBeInTheDocument();
+    expect(within(pan115Card).getByText('115用户_9527')).toBeInTheDocument();
+
+    const biliCard = screen.getByTestId('plugin-card-bilibili');
+    expect(within(biliCard).getByText('B 站投稿')).toBeInTheDocument();
+    expect(within(biliCard).getByText('视频平台')).toBeInTheDocument();
+    expect(within(biliCard).getByText('未绑定')).toBeInTheDocument();
+
+    const douyinCard = screen.getByTestId('plugin-card-douyin-assist');
+    expect(within(douyinCard).getByText('抖音发布助手')).toBeInTheDocument();
+    expect(within(douyinCard).getByText('发布助手')).toBeInTheDocument();
+    expect(within(douyinCard).getByText('免登录')).toBeInTheDocument();
+    expect(within(douyinCard).queryByRole('button', { name: /绑定账号/ })).not.toBeInTheDocument();
+
+    // Clicking 打开 ./plugins/ 目录 calls ipc.openFolder('plugins')
+    await user.click(openDirBtn);
+    await waitFor(() => {
+      expect(mockIpc.openFolder).toHaveBeenCalledWith('plugins', undefined);
+    });
+
+    // Clicking 刷新插件列表 invokes ipc.listPlugins
+    await user.click(refreshBtn);
+    await waitFor(() => {
+      expect(mockIpc.listPlugins).toHaveBeenCalledTimes(1);
+    });
+
+    // Inline login drawer + QR rendering on bilibili card
+    await user.click(within(biliCard).getByRole('button', { name: /绑定账号/ }));
+    const biliDrawer = screen.getByTestId('plugin-login-drawer-bilibili');
+    expect(biliDrawer).toBeInTheDocument();
+
+    act(() => {
+      useAppStore.setState({
+        activeQr: {
+          session_id: 'qr_1',
+          plugin_id: 'bilibili',
+          event_type: 'qr',
+          qr_content: 'https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1',
+          status: 'waiting',
+          hint: '请使用 B 站 App 扫码',
+          expires_in_sec: 120,
+          message: null,
+        },
+      });
+    });
+
+    const qrImg = await within(biliDrawer).findByAltText('登录二维码');
+    expect(qrImg).toHaveAttribute('src', 'data:image/png;base64,MOCK_QR');
+
+    await user.click(within(biliDrawer).getByRole('button', { name: '取消' }));
+    expect(screen.queryByTestId('plugin-login-drawer-bilibili')).not.toBeInTheDocument();
+
+    // Re-login drawer on pan115 renders login_fields and invokes ipc.pluginAuthLogin
+    await user.click(within(pan115Card).getByRole('button', { name: /重登/ }));
+    const pan115Drawer = screen.getByTestId('plugin-login-drawer-pan115');
+    expect(within(pan115Drawer).getByLabelText(/扫码终端/)).toHaveValue('alipaymini');
+    await user.type(
+      within(pan115Drawer).getByLabelText(/Cookie/),
+      'UID=1; CID=2; SEID=3',
+    );
+    await user.click(within(pan115Drawer).getByRole('button', { name: /确认绑定/ }));
+    await waitFor(() => {
+      expect(mockIpc.pluginAuthLogin).toHaveBeenCalledWith('pan115', {
+        login_app: 'alipaymini',
+        cookie_override: 'UID=1; CID=2; SEID=3',
+      });
+    });
+
+    // Unbind action on logged-in pan115 card
+    await user.click(within(pan115Card).getByRole('button', { name: /解绑/ }));
+    await waitFor(() => {
+      expect(mockIpc.pluginAuthLogout).toHaveBeenCalledWith('pan115');
+    });
+
+    // Toggle netcafe safety switch (下机即焚) and save
+    const ephemeralToggle = screen.getByLabelText(
+      /退出软件时自动清空所有插件登录凭证（下机即焚）/,
+    );
+    expect(ephemeralToggle).not.toBeChecked();
+    await user.click(ephemeralToggle);
+    expect(ephemeralToggle).toBeChecked();
+
+    await user.click(screen.getByRole('button', { name: /保存设置/ }));
+
+    await waitFor(() => {
+      expect(mockIpc.saveAppConfig).toHaveBeenCalledTimes(1);
+    });
+    const savedArg = mockIpc.saveAppConfig.mock.calls[0][0] as AppConfig;
+    expect(savedArg.plugins.ephemeral_auth_on_exit).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('renders clean empty state in 上传插件 tab when no plugins are installed', async () => {
+    const user = userEvent.setup();
+
+    useAppStore.setState({
+      plugins: [],
+      pluginWarnings: [],
+    });
+
+    render(<SettingsModal isOpen={true} onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole('tab', { name: /上传插件/ }));
+
+    expect(screen.getByText(/尚未检测到上传插件/)).toBeInTheDocument();
+    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.2-win-x64\.zip/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /打开 \.\/plugins\/ 目录/ })).toBeInTheDocument();
+  });
+
+  it('ignores stale login resolution from plugin A after switching to plugin B and starting B login', async () => {
+    const user = userEvent.setup();
+    const samplePlugins = makeSamplePlugins();
+
+    let resolvePan115!: (val: PluginAuthResult) => void;
+    let resolveBili!: (val: PluginAuthResult) => void;
+
+    mockIpc.pluginAuthLogin.mockImplementation((pluginId: string) => {
+      if (pluginId === 'pan115') {
+        return new Promise<PluginAuthResult>((resolve) => {
+          resolvePan115 = resolve;
+        });
+      }
+      return new Promise<PluginAuthResult>((resolve) => {
+        resolveBili = resolve;
+      });
+    });
+
+    useAppStore.setState({
+      plugins: samplePlugins,
+      pluginAuth: {
+        pan115: { plugin_id: 'pan115', logged_in: false, account_name: null, message: null },
+        bilibili: { plugin_id: 'bilibili', logged_in: false, account_name: null, message: null },
+      },
+    });
+
+    render(<SettingsModal isOpen={true} onClose={vi.fn()} />);
+    await user.click(screen.getByRole('tab', { name: /上传插件/ }));
+
+    // Start QR login on plugin A (pan115)
+    const pan115Card = screen.getByTestId('plugin-card-pan115');
+    await user.click(within(pan115Card).getByRole('button', { name: /绑定账号/ }));
+    const pan115Drawer = screen.getByTestId('plugin-login-drawer-pan115');
+    await user.click(within(pan115Drawer).getByRole('button', { name: /扫码绑定/ }));
+
+    // Switch to plugin B (bilibili) and start B login before A resolves
+    const biliCard = screen.getByTestId('plugin-card-bilibili');
+    await user.click(within(biliCard).getByRole('button', { name: /绑定账号/ }));
+    expect(mockIpc.cancelPluginAuth).toHaveBeenCalledWith('pan115');
+
+    const biliDrawer = screen.getByTestId('plugin-login-drawer-bilibili');
+    await user.click(within(biliDrawer).getByRole('button', { name: /扫码绑定/ }));
+    expect(within(biliDrawer).getByRole('button', { name: /等待扫码中/ })).toBeDisabled();
+
+    // Now plugin A's cancelled login resolves with an error payload
+    await act(async () => {
+      resolvePan115({
+        plugin_id: 'pan115',
+        logged_in: false,
+        account_name: null,
+        message: '115 登录已取消',
+      });
+      await Promise.resolve();
+    });
+
+    // B's drawer must remain open, free of A's error, and still in-flight
+    expect(screen.getByTestId('plugin-login-drawer-bilibili')).toBeInTheDocument();
+    expect(within(biliDrawer).queryByText('115 登录已取消')).not.toBeInTheDocument();
+    expect(within(biliDrawer).getByRole('button', { name: /等待扫码中/ })).toBeDisabled();
+
+    // Completing B's login closes B's drawer and updates B's account display
+    await act(async () => {
+      resolveBili({
+        plugin_id: 'bilibili',
+        logged_in: true,
+        account_name: 'UP主_测试',
+        message: '绑定成功',
+      });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('plugin-login-drawer-bilibili')).not.toBeInTheDocument();
+    });
+    expect(within(biliCard).getByText('UP主_测试')).toBeInTheDocument();
+  });
+
+  it('scopes activeQr strictly to expanded plugin and avoids re-encoding QR on qr_status poll updates', async () => {
+    const user = userEvent.setup();
+    const samplePlugins = makeSamplePlugins();
+    const toDataUrlMock = vi.mocked(QRCode.toDataURL);
+
+    useAppStore.setState({
+      plugins: samplePlugins,
+      pluginAuth: {
+        pan115: { plugin_id: 'pan115', logged_in: false, account_name: null, message: null },
+        bilibili: { plugin_id: 'bilibili', logged_in: false, account_name: null, message: null },
+      },
+    });
+
+    render(<SettingsModal isOpen={true} onClose={vi.fn()} />);
+    await user.click(screen.getByRole('tab', { name: /上传插件/ }));
+
+    const biliCard = screen.getByTestId('plugin-card-bilibili');
+    await user.click(within(biliCard).getByRole('button', { name: /绑定账号/ }));
+    const biliDrawer = screen.getByTestId('plugin-login-drawer-bilibili');
+
+    // Emit activeQr belonging to pan115 -> must NOT leak into bilibili drawer
+    act(() => {
+      useAppStore.getState().handlePluginQr({
+        session_id: 'qr_pan115',
+        plugin_id: 'pan115',
+        event_type: 'qr',
+        qr_content: 'https://115.com/qr/1',
+        status: 'waiting',
+        hint: '请使用 115 App 扫码',
+        expires_in_sec: 120,
+        message: null,
+      });
+    });
+
+    expect(within(biliDrawer).queryByAltText('登录二维码')).not.toBeInTheDocument();
+    expect(within(biliDrawer).queryByText('请使用 115 App 扫码')).not.toBeInTheDocument();
+    expect(toDataUrlMock).not.toHaveBeenCalled();
+
+    // Emit qr for bilibili -> encodes once
+    act(() => {
+      useAppStore.getState().handlePluginQr({
+        session_id: 'qr_bili',
+        plugin_id: 'bilibili',
+        event_type: 'qr',
+        qr_content: 'https://passport.bilibili.com/qr/1',
+        status: 'waiting',
+        hint: '请使用 B 站 App 扫码',
+        expires_in_sec: 180,
+        message: null,
+      });
+    });
+
+    const qrImg = await within(biliDrawer).findByAltText('登录二维码');
+    expect(qrImg).toHaveAttribute('src', 'data:image/png;base64,MOCK_QR');
+    expect(toDataUrlMock).toHaveBeenCalledTimes(1);
+
+    // Emit qr_status poll update for same QR -> updates status text WITHOUT re-encoding QR
+    act(() => {
+      useAppStore.getState().handlePluginQr({
+        session_id: 'qr_bili',
+        plugin_id: 'bilibili',
+        event_type: 'qr_status',
+        qr_content: null,
+        status: 'scanned',
+        hint: null,
+        expires_in_sec: null,
+        message: '已扫码，请在手机确认',
+      });
+    });
+
+    expect(within(biliDrawer).getByText('已扫码，请在手机确认')).toBeInTheDocument();
+    expect(within(biliDrawer).getByAltText('登录二维码')).toBeInTheDocument();
+    expect(toDataUrlMock).toHaveBeenCalledTimes(1);
+
+    // Emit new qr_content for bilibili -> re-encodes with new content
+    act(() => {
+      useAppStore.getState().handlePluginQr({
+        session_id: 'qr_bili_2',
+        plugin_id: 'bilibili',
+        event_type: 'qr',
+        qr_content: 'https://passport.bilibili.com/qr/2',
+        status: 'waiting',
+        hint: '二维码已刷新',
+        expires_in_sec: 180,
+        message: null,
+      });
+    });
+
+    await waitFor(() => {
+      expect(toDataUrlMock).toHaveBeenCalledTimes(2);
+    });
+    expect(toDataUrlMock).toHaveBeenLastCalledWith(
+      'https://passport.bilibili.com/qr/2',
+      { width: 200, margin: 2 },
+    );
+
+    // Switch drawer to pan115 while activeQr belongs to bilibili -> must NOT show bilibili QR/hint
+    const pan115Card = screen.getByTestId('plugin-card-pan115');
+    await user.click(within(pan115Card).getByRole('button', { name: /绑定账号/ }));
+    const pan115Drawer = screen.getByTestId('plugin-login-drawer-pan115');
+    expect(within(pan115Drawer).queryByAltText('登录二维码')).not.toBeInTheDocument();
+    expect(within(pan115Drawer).queryByText('二维码已刷新')).not.toBeInTheDocument();
+    expect(within(pan115Drawer).queryByText(/有效期约 180 秒/)).not.toBeInTheDocument();
   });
 });
 

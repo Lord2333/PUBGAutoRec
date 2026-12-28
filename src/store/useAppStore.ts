@@ -2,9 +2,12 @@ import { create } from 'zustand';
 import { ipc } from '@/lib/ipc';
 import type {
   AppConfig,
+  DiscoveredPlugin,
+  EventFilter,
   ExportedVideoInfo,
   ExportFinishedEvent,
   ExportJobState,
+  ExportMetaRecord,
   ExportProgressEvent,
   ExportRequest,
   ExportSegmentInput,
@@ -16,14 +19,22 @@ import type {
   NavTab,
   ObsConnectionState,
   OpenFolderKind,
+  PluginAuthResult,
+  PluginManifest,
+  PluginQrEvent,
   ResolvedPaths,
   StorageStats,
   ToastItem,
-  EventFilter,
+  UploadFinishedEvent,
+  UploadJobState,
+  UploadProgressEvent,
+  UploadRequest,
+  UploadStarted,
 } from '@/types/ipc';
 
 const MAX_TOASTS = 5;
 const MAX_BUFFERED_EXPORT_JOBS = 16;
+const MAX_BUFFERED_UPLOAD_JOBS = 32;
 const TOAST_LEVELS = new Set<ToastItem['level']>([
   'info',
   'warning',
@@ -36,17 +47,50 @@ let montageItemCounter = 0;
 
 const pendingExportProgress = new Map<string, ExportProgressEvent>();
 const pendingExportFinished = new Map<string, ExportFinishedEvent>();
+const pendingUploadProgress = new Map<string, UploadProgressEvent>();
+const pendingUploadFinished = new Map<string, UploadFinishedEvent>();
+const pluginLoginTokens = new Map<string, number>();
 
-function setBoundedMap<V>(map: Map<string, V>, key: string, value: V): void {
+function bumpPluginLoginToken(pluginId: string): number {
+  const next = (pluginLoginTokens.get(pluginId) ?? 0) + 1;
+  pluginLoginTokens.set(pluginId, next);
+  return next;
+}
+
+function bumpAllPluginLoginTokens(): void {
+  for (const [pluginId, current] of pluginLoginTokens.entries()) {
+    pluginLoginTokens.set(pluginId, current + 1);
+  }
+}
+
+function isCurrentPluginLoginToken(pluginId: string, token: number): boolean {
+  return pluginLoginTokens.get(pluginId) === token;
+}
+
+function setBoundedMap<V>(
+  map: Map<string, V>,
+  key: string,
+  value: V,
+  maxSize = MAX_BUFFERED_EXPORT_JOBS,
+): void {
   if (map.has(key)) {
     map.delete(key);
-  } else if (map.size >= MAX_BUFFERED_EXPORT_JOBS) {
+  } else if (map.size >= maxSize) {
     const oldestKey = map.keys().next().value;
     if (oldestKey !== undefined) {
       map.delete(oldestKey);
     }
   }
   map.set(key, value);
+}
+
+function fileNameFromPath(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] ?? trimmed;
 }
 
 function applyExportProgressToJob(
@@ -80,6 +124,59 @@ function applyExportFinishedToJob(
     percent: finished.success ? 100 : job.percent,
     status,
     error: finished.error ?? (status === 'error' ? '导出失败' : null),
+  };
+}
+
+function applyUploadProgressToJob(
+  job: UploadJobState,
+  progress: UploadProgressEvent,
+): UploadJobState {
+  if (job.status !== 'running') {
+    return job;
+  }
+  return {
+    ...job,
+    percent: Math.min(100, Math.max(0, progress.percent)),
+    uploaded_bytes: Math.max(0, progress.uploaded_bytes),
+    total_bytes:
+      progress.total_bytes > 0 ? progress.total_bytes : job.total_bytes,
+    speed_bps: Math.max(0, progress.speed_bps),
+    stage: progress.stage || job.stage,
+    message: progress.message ?? job.message,
+  };
+}
+
+function applyUploadFinishedToJob(
+  job: UploadJobState,
+  finished: UploadFinishedEvent,
+  uploadModalOpen: boolean,
+): UploadJobState {
+  let status: UploadJobState['status'] = 'error';
+  if (finished.cancelled) {
+    status = 'cancelled';
+  } else if (finished.success) {
+    status = 'completed';
+  }
+  return {
+    ...job,
+    percent: finished.success ? 100 : job.percent,
+    speed_bps: 0,
+    stage: finished.success
+      ? 'done'
+      : finished.cancelled
+        ? 'cancelled'
+        : 'error',
+    status,
+    url: finished.url ?? job.url,
+    error_code: finished.error_code ?? null,
+    message:
+      finished.message ??
+      (status === 'completed'
+        ? '上传完成'
+        : status === 'cancelled'
+          ? '已取消上传'
+          : '上传失败'),
+    unread: !uploadModalOpen && (status === 'completed' || status === 'error'),
   };
 }
 
@@ -181,6 +278,16 @@ export interface AppStoreState {
   settingsOpen: boolean;
   exportJob: ExportJobState | null;
   toasts: ToastItem[];
+  plugins: PluginManifest[];
+  pluginWarnings: string[];
+  pluginAuth: Record<string, PluginAuthResult>;
+  uploadJobs: Record<string, UploadJobState>;
+  uploadModalOpen: boolean;
+  uploadTargetPath: string | null;
+  uploadTargetMeta: ExportMetaRecord | null;
+  activeQr: PluginQrEvent | null;
+  closeConfirmOpen: boolean;
+  closeConfirmActiveCount: number;
 
   bootstrap: () => Promise<void>;
   setActiveNav: (nav: NavTab) => void;
@@ -239,13 +346,32 @@ export interface AppStoreState {
   handleObsStateChanged: (obsState: ObsConnectionState) => void;
   handleExportProgress: (progress: ExportProgressEvent) => void;
   handleExportFinished: (finished: ExportFinishedEvent) => void;
+  refreshPlugins: (silent?: boolean) => Promise<void>;
+  checkPluginAuth: (pluginId: string) => Promise<PluginAuthResult | null>;
+  loginPlugin: (
+    pluginId: string,
+    authFields?: Record<string, unknown>,
+  ) => Promise<PluginAuthResult | null>;
+  cancelPluginLogin: (pluginId: string) => Promise<void>;
+  logoutPlugin: (pluginId: string) => Promise<PluginAuthResult | null>;
+  openUploadModal: (filePath: string | null) => Promise<void>;
+  closeUploadModal: () => void;
+  markUploadsRead: () => void;
+  startUpload: (req: UploadRequest) => Promise<UploadStarted | null>;
+  cancelUpload: (jobId: string) => Promise<void>;
+  dismissUploadJob: (jobId: string) => void;
+  handleUploadProgress: (progress: UploadProgressEvent) => void;
+  handleUploadFinished: (finished: UploadFinishedEvent) => void;
+  handlePluginQr: (event: PluginQrEvent) => void;
+  setCloseConfirmOpen: (open: boolean, activeCount?: number) => void;
+  confirmForceExit: () => Promise<void>;
 }
 
 export const INITIAL_STORE_STATE = {
   initialized: false,
   loading: false,
-  appDisplayVersion: 'alpha0.1',
-  appSemver: '0.1.0-alpha.1',
+  appDisplayVersion: 'alpha0.2',
+  appSemver: '0.2.0-alpha.2',
   activeNav: 'library' as NavTab,
   config: null as AppConfig | null,
   paths: null as ResolvedPaths | null,
@@ -269,6 +395,16 @@ export const INITIAL_STORE_STATE = {
   settingsOpen: false,
   exportJob: null as ExportJobState | null,
   toasts: [] as ToastItem[],
+  plugins: [] as PluginManifest[],
+  pluginWarnings: [] as string[],
+  pluginAuth: {} as Record<string, PluginAuthResult>,
+  uploadJobs: {} as Record<string, UploadJobState>,
+  uploadModalOpen: false,
+  uploadTargetPath: null as string | null,
+  uploadTargetMeta: null as ExportMetaRecord | null,
+  activeQr: null as PluginQrEvent | null,
+  closeConfirmOpen: false,
+  closeConfirmActiveCount: 0,
 };
 
 export const useAppStore = create<AppStoreState>((set, get) => {
@@ -337,6 +473,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     bootstrap: async () => {
       pendingExportProgress.clear();
       pendingExportFinished.clear();
+      pendingUploadProgress.clear();
+      pendingUploadFinished.clear();
+      pluginLoginTokens.clear();
       set({ loading: true });
       try {
         const data = await ipc.getBootstrapState();
@@ -347,8 +486,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         set({
           initialized: true,
           loading: false,
-          appDisplayVersion: data.app_display_version || 'alpha0.1',
-          appSemver: data.app_semver || '0.1.0-alpha.1',
+          appDisplayVersion: data.app_display_version || 'alpha0.2',
+          appSemver: data.app_semver || '0.2.0-alpha.2',
           config: data.config,
           paths: data.paths,
           matches: sortedMatches,
@@ -369,6 +508,9 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         for (const warning of data.warnings ?? []) {
           pushToastImpl('warning', warning);
         }
+
+        // Silently discover installed upload plugins (zero error/toast if ./plugins is empty)
+        await get().refreshPlugins(true);
       } catch (err) {
         set({ initialized: true, loading: false });
         pushToastImpl('error', errorMessage(err, '初始化加载失败'));
@@ -767,6 +909,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     saveConfig: async (config) => {
       const prevPaths = get().paths;
+      const prevEphemeral =
+        get().config?.plugins?.ephemeral_auth_on_exit ?? false;
       try {
         const loaded = await ipc.saveAppConfig(config);
         const resolvedLoaded: LoadedConfig =
@@ -779,6 +923,7 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                   cache_dir: config.cache_dir,
                   clips_dir: config.clips_dir,
                   export_dir: config.export_dir,
+                  plugins_dir: './plugins',
                   demos_dir: config.pubg_demos_dir,
                   watermark_image: config.watermark.image_path,
                 },
@@ -799,6 +944,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         const cacheDirChanged =
           prevPaths !== null &&
           prevPaths.cache_dir !== resolvedLoaded.paths.cache_dir;
+        const nextEphemeral =
+          resolvedLoaded.config.plugins?.ephemeral_auth_on_exit ?? false;
 
         const reloadTasks: Promise<void>[] = [];
 
@@ -880,6 +1027,26 @@ export const useAppStore = create<AppStoreState>((set, get) => {
               }
             })(),
           );
+        }
+
+        if (prevEphemeral !== nextEphemeral) {
+          bumpAllPluginLoginTokens();
+          set({ pluginAuth: {}, activeQr: null });
+          const authPlugins = get().plugins.filter(
+            (p) => p.auth.mode !== 'none',
+          );
+          if (
+            authPlugins.length > 0 &&
+            typeof ipc.pluginAuthStatus === 'function'
+          ) {
+            reloadTasks.push(
+              (async () => {
+                await Promise.all(
+                  authPlugins.map((p) => get().checkPluginAuth(p.id)),
+                );
+              })(),
+            );
+          }
         }
 
         if (reloadTasks.length > 0) {
@@ -1156,6 +1323,481 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       if (finished.success) {
         refreshExportedVideosSilently();
         refreshStorageStatsSilently();
+      }
+    },
+
+    refreshPlugins: async (silent = false) => {
+      if (typeof ipc.listPlugins !== 'function') {
+        return;
+      }
+      try {
+        const result = await ipc.listPlugins();
+        const rawPlugins = Array.isArray(result?.plugins) ? result.plugins : [];
+        const manifests: PluginManifest[] = rawPlugins
+          .map((entry) =>
+            entry && typeof entry === 'object' && 'manifest' in entry
+              ? (entry as DiscoveredPlugin).manifest
+              : (entry as unknown as PluginManifest),
+          )
+          .filter(
+            (m): m is PluginManifest =>
+              Boolean(m && typeof m === 'object' && typeof m.id === 'string'),
+          );
+        const warnings = Array.isArray(result?.warnings) ? result.warnings : [];
+
+        set((state) => {
+          const validIds = new Set(manifests.map((m) => m.id));
+          const nextAuth: Record<string, PluginAuthResult> = {};
+          for (const [id, auth] of Object.entries(state.pluginAuth)) {
+            if (validIds.has(id)) {
+              nextAuth[id] = auth;
+            }
+          }
+          return {
+            plugins: manifests,
+            pluginWarnings: warnings,
+            pluginAuth: nextAuth,
+          };
+        });
+      } catch (err) {
+        if (!silent) {
+          pushToastImpl('error', errorMessage(err, '刷新插件列表失败'));
+        }
+      }
+    },
+
+    checkPluginAuth: async (pluginId) => {
+      if (!pluginId || typeof ipc.pluginAuthStatus !== 'function') {
+        return null;
+      }
+      try {
+        const result = await ipc.pluginAuthStatus(pluginId);
+        if (result && typeof result === 'object' && 'logged_in' in result) {
+          set((state) => ({
+            pluginAuth: {
+              ...state.pluginAuth,
+              [pluginId]: result,
+            },
+          }));
+          return result;
+        }
+        return null;
+      } catch (err) {
+        const fallback: PluginAuthResult = {
+          plugin_id: pluginId,
+          logged_in: false,
+          account_name: null,
+          message: errorMessage(err, '检查插件登录状态失败'),
+        };
+        set((state) => ({
+          pluginAuth: {
+            ...state.pluginAuth,
+            [pluginId]: fallback,
+          },
+        }));
+        return fallback;
+      }
+    },
+
+    loginPlugin: async (pluginId, authFields = {}) => {
+      if (!pluginId) {
+        return null;
+      }
+      const loginToken = bumpPluginLoginToken(pluginId);
+      set({ activeQr: null });
+      try {
+        const result = await ipc.pluginAuthLogin(pluginId, authFields);
+        if (!isCurrentPluginLoginToken(pluginId, loginToken)) {
+          return null;
+        }
+        const normalized: PluginAuthResult =
+          result && typeof result === 'object' && 'logged_in' in result
+            ? result
+            : {
+                plugin_id: pluginId,
+                logged_in: false,
+                account_name: null,
+                message: '登录未返回有效状态',
+              };
+
+        set((state) => ({
+          pluginAuth: {
+            ...state.pluginAuth,
+            [pluginId]: normalized,
+          },
+          activeQr:
+            state.activeQr?.plugin_id === pluginId ? null : state.activeQr,
+        }));
+
+        if (normalized.logged_in) {
+          pushToastImpl('success', normalized.message || '账号绑定成功');
+        } else if (normalized.message) {
+          pushToastImpl('warning', normalized.message);
+        }
+        return normalized;
+      } catch (err) {
+        if (!isCurrentPluginLoginToken(pluginId, loginToken)) {
+          return null;
+        }
+        set((state) => ({
+          activeQr:
+            state.activeQr?.plugin_id === pluginId ? null : state.activeQr,
+        }));
+        pushToastImpl('error', errorMessage(err, '插件账号绑定失败'));
+        return null;
+      }
+    },
+
+    cancelPluginLogin: async (pluginId) => {
+      if (!pluginId) {
+        return;
+      }
+      bumpPluginLoginToken(pluginId);
+      set((state) => ({
+        activeQr:
+          state.activeQr?.plugin_id === pluginId ? null : state.activeQr,
+      }));
+      try {
+        await ipc.cancelPluginAuth(pluginId);
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '取消扫码登录失败'));
+      }
+    },
+
+    logoutPlugin: async (pluginId) => {
+      if (!pluginId) {
+        return null;
+      }
+      bumpPluginLoginToken(pluginId);
+      try {
+        const result = await ipc.pluginAuthLogout(pluginId);
+        const normalized: PluginAuthResult =
+          result && typeof result === 'object' && 'logged_in' in result
+            ? result
+            : {
+                plugin_id: pluginId,
+                logged_in: false,
+                account_name: null,
+                message: '已解绑账号',
+              };
+        set((state) => ({
+          pluginAuth: {
+            ...state.pluginAuth,
+            [pluginId]: normalized,
+          },
+          activeQr:
+            state.activeQr?.plugin_id === pluginId ? null : state.activeQr,
+        }));
+        pushToastImpl('info', normalized.message || '已解绑账号');
+        return normalized;
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '解绑账号失败'));
+        return null;
+      }
+    },
+
+    openUploadModal: async (filePath) => {
+      set((state) => {
+        const nextJobs: Record<string, UploadJobState> = {};
+        for (const [id, job] of Object.entries(state.uploadJobs)) {
+          nextJobs[id] = job.unread ? { ...job, unread: false } : job;
+        }
+        return {
+          uploadModalOpen: true,
+          uploadTargetPath: filePath,
+          uploadTargetMeta: null,
+          uploadJobs: nextJobs,
+        };
+      });
+
+      if (filePath && typeof ipc.getExportMeta === 'function') {
+        try {
+          const meta = await ipc.getExportMeta(filePath);
+          if (
+            get().uploadModalOpen &&
+            get().uploadTargetPath === filePath &&
+            meta &&
+            typeof meta === 'object'
+          ) {
+            set({ uploadTargetMeta: meta });
+          }
+        } catch {
+          // Non-fatal: template rendering falls back cleanly to filename
+        }
+      }
+    },
+
+    closeUploadModal: () => {
+      set({ uploadModalOpen: false });
+    },
+
+    markUploadsRead: () => {
+      set((state) => {
+        let changed = false;
+        const nextJobs: Record<string, UploadJobState> = {};
+        for (const [id, job] of Object.entries(state.uploadJobs)) {
+          if (job.unread) {
+            changed = true;
+            nextJobs[id] = { ...job, unread: false };
+          } else {
+            nextJobs[id] = job;
+          }
+        }
+        return changed ? { uploadJobs: nextJobs } : state;
+      });
+    },
+
+    startUpload: async (req) => {
+      try {
+        const started = await ipc.startUpload(req);
+        const resolvedPluginId = started.plugin_id || req.plugin_id;
+        const resolvedFilePath = started.file_path || req.file_path;
+
+        let nextJob: UploadJobState = {
+          job_id: started.job_id,
+          plugin_id: resolvedPluginId,
+          file_path: resolvedFilePath,
+          file_name: fileNameFromPath(resolvedFilePath),
+          percent: 0,
+          uploaded_bytes: 0,
+          total_bytes: 0,
+          speed_bps: 0,
+          stage: 'uploading',
+          message: null,
+          status: 'running',
+          url: null,
+          error_code: null,
+          unread: false,
+          started_at_ms: Date.now(),
+        };
+
+        const bufferedProgress = pendingUploadProgress.get(started.job_id);
+        if (bufferedProgress) {
+          pendingUploadProgress.delete(started.job_id);
+          nextJob = applyUploadProgressToJob(nextJob, bufferedProgress);
+        }
+
+        const bufferedFinished = pendingUploadFinished.get(started.job_id);
+        if (bufferedFinished) {
+          pendingUploadFinished.delete(started.job_id);
+          nextJob = applyUploadFinishedToJob(
+            nextJob,
+            bufferedFinished,
+            get().uploadModalOpen,
+          );
+        }
+
+        set((state) => ({
+          uploadJobs: {
+            ...state.uploadJobs,
+            [started.job_id]: nextJob,
+          },
+          config: state.config
+            ? {
+                ...state.config,
+                plugins: {
+                  ...state.config.plugins,
+                  last_plugin_id: resolvedPluginId,
+                },
+              }
+            : state.config,
+        }));
+
+        if (bufferedFinished && !get().uploadModalOpen) {
+          if (nextJob.status === 'completed') {
+            pushToastImpl(
+              'success',
+              nextJob.message || `${nextJob.file_name} 上传完成`,
+            );
+          } else if (nextJob.status === 'error') {
+            pushToastImpl(
+              'error',
+              nextJob.message || `${nextJob.file_name} 上传失败`,
+            );
+          }
+        }
+
+        return started;
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '启动上传任务失败'));
+        return null;
+      }
+    },
+
+    cancelUpload: async (jobId) => {
+      if (!jobId) {
+        return;
+      }
+      try {
+        await ipc.cancelUpload(jobId);
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '取消上传失败'));
+      }
+    },
+
+    dismissUploadJob: (jobId) => {
+      pendingUploadProgress.delete(jobId);
+      pendingUploadFinished.delete(jobId);
+      set((state) => {
+        if (!(jobId in state.uploadJobs)) {
+          return state;
+        }
+        const nextJobs = { ...state.uploadJobs };
+        delete nextJobs[jobId];
+        return { uploadJobs: nextJobs };
+      });
+    },
+
+    handleUploadProgress: (progress) => {
+      const currentJob = get().uploadJobs[progress.job_id];
+      if (!currentJob) {
+        if (!pendingUploadFinished.has(progress.job_id)) {
+          setBoundedMap(
+            pendingUploadProgress,
+            progress.job_id,
+            progress,
+            MAX_BUFFERED_UPLOAD_JOBS,
+          );
+        }
+        return;
+      }
+      if (currentJob.status !== 'running') {
+        return;
+      }
+      set((state) => {
+        const latest = state.uploadJobs[progress.job_id];
+        if (!latest || latest.status !== 'running') {
+          return state;
+        }
+        return {
+          uploadJobs: {
+            ...state.uploadJobs,
+            [progress.job_id]: applyUploadProgressToJob(latest, progress),
+          },
+        };
+      });
+    },
+
+    handleUploadFinished: (finished) => {
+      const currentJob = get().uploadJobs[finished.job_id];
+      if (!currentJob) {
+        pendingUploadProgress.delete(finished.job_id);
+        setBoundedMap(
+          pendingUploadFinished,
+          finished.job_id,
+          finished,
+          MAX_BUFFERED_UPLOAD_JOBS,
+        );
+        return;
+      }
+
+      const uploadModalOpen = get().uploadModalOpen;
+      const updated = applyUploadFinishedToJob(
+        currentJob,
+        finished,
+        uploadModalOpen,
+      );
+
+      set((state) => {
+        const latest = state.uploadJobs[finished.job_id];
+        if (!latest) {
+          return state;
+        }
+        return {
+          uploadJobs: {
+            ...state.uploadJobs,
+            [finished.job_id]: applyUploadFinishedToJob(
+              latest,
+              finished,
+              state.uploadModalOpen,
+            ),
+          },
+        };
+      });
+
+      if (!uploadModalOpen) {
+        if (updated.status === 'completed') {
+          pushToastImpl(
+            'success',
+            updated.message || `${updated.file_name} 上传完成`,
+          );
+        } else if (updated.status === 'error') {
+          pushToastImpl(
+            'error',
+            updated.message || `${updated.file_name} 上传失败`,
+          );
+        }
+      }
+    },
+
+    handlePluginQr: (event) => {
+      set((state) => {
+        if (event.event_type === 'qr') {
+          return {
+            activeQr: {
+              ...event,
+              status: event.status ?? 'waiting',
+            },
+          };
+        }
+        const prev = state.activeQr;
+        const sameSession =
+          prev !== null &&
+          prev.plugin_id === event.plugin_id &&
+          (!prev.session_id ||
+            !event.session_id ||
+            prev.session_id === event.session_id);
+        if (!event.qr_content && !sameSession) {
+          return state;
+        }
+        return {
+          activeQr: {
+            session_id: event.session_id || prev?.session_id || '',
+            plugin_id: event.plugin_id,
+            event_type: event.event_type,
+            qr_content:
+              event.qr_content ?? (sameSession ? prev.qr_content : null),
+            status: event.status ?? (sameSession ? prev.status : null),
+            hint: event.hint ?? (sameSession ? prev.hint : null),
+            expires_in_sec:
+              event.expires_in_sec ??
+              (sameSession ? prev.expires_in_sec : null),
+            message: event.message ?? (sameSession ? prev.message : null),
+          },
+        };
+      });
+    },
+
+    setCloseConfirmOpen: (open, activeCount) => {
+      set((state) => {
+        if (!open) {
+          return {
+            closeConfirmOpen: false,
+            closeConfirmActiveCount: 0,
+          };
+        }
+        const computedActive =
+          typeof activeCount === 'number' && Number.isFinite(activeCount)
+            ? activeCount
+            : Object.values(state.uploadJobs).filter(
+                (j) => j.status === 'running',
+              ).length;
+        return {
+          closeConfirmOpen: true,
+          closeConfirmActiveCount: Math.max(1, computedActive),
+        };
+      });
+    },
+
+    confirmForceExit: async () => {
+      set({
+        closeConfirmOpen: false,
+        closeConfirmActiveCount: 0,
+      });
+      try {
+        await ipc.confirmExitCancelUploads();
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '退出并取消上传失败'));
       }
     },
   };

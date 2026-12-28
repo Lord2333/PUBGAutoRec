@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
-import { Pin } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Pin, Upload } from 'lucide-react';
 import { ipc } from '@/lib/ipc';
 import { formatMatchClock } from '@/lib/timelineMath';
 import { useAppStore } from '@/store/useAppStore';
-import type { ObsConnectionState } from '@/types/ipc';
+import type { ObsConnectionState, UploadJobState } from '@/types/ipc';
 
 function formatStorageCompact(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -73,12 +73,80 @@ function getObsPillMeta(obsState: ObsConnectionState): {
   }
 }
 
+function getUploadPillMeta(
+  uploadJobs: Record<string, UploadJobState> | undefined,
+): {
+  kind: 'running' | 'completed' | 'error';
+  label: string;
+  pillClass: string;
+  title: string;
+} | null {
+  const jobs = Object.values(uploadJobs ?? {});
+  if (jobs.length === 0) {
+    return null;
+  }
+
+  const runningJobs = jobs.filter((job) => job.status === 'running');
+  if (runningJobs.length > 0) {
+    const totalPercent = runningJobs.reduce(
+      (sum, job) => sum + (Number.isFinite(job.percent) ? job.percent : 0),
+      0,
+    );
+    const avgPercent = Math.min(
+      100,
+      Math.max(0, Math.round(totalPercent / runningJobs.length)),
+    );
+    const label =
+      runningJobs.length > 1
+        ? `上传中 (${runningJobs.length}) ${avgPercent}%`
+        : `上传中 ${avgPercent}%`;
+
+    return {
+      kind: 'running',
+      label,
+      pillClass:
+        'bg-[#F5A623]/12 hover:bg-[#F5A623]/20 border-[#F5A623]/35 text-[#F5A623]',
+      title:
+        runningJobs.length > 1
+          ? `${runningJobs.length} 个视频正在后台上传 (${avgPercent}%) — 点击查看进度或取消`
+          : `正在后台上传 ${runningJobs[0].file_name} (${avgPercent}%) — 点击查看进度或取消`,
+    };
+  }
+
+  const unreadFinished = jobs.filter(
+    (job) => job.unread && (job.status === 'completed' || job.status === 'error'),
+  );
+  if (unreadFinished.length === 0) {
+    return null;
+  }
+
+  if (unreadFinished.some((job) => job.status === 'error')) {
+    return {
+      kind: 'error',
+      label: '上传失败',
+      pillClass:
+        'bg-[#EF4444]/12 hover:bg-[#EF4444]/20 border-[#EF4444]/35 text-red-400',
+      title: '有后台上传任务失败 — 点击查看详情',
+    };
+  }
+
+  return {
+    kind: 'completed',
+    label: '上传完成',
+    pillClass:
+      'bg-[#22C55E]/12 hover:bg-[#22C55E]/20 border-[#22C55E]/35 text-[#4ADE80]',
+    title: '视频上传已完成 — 点击查看结果或复制链接',
+  };
+}
+
 export function TopBar() {
   const appDisplayVersion = useAppStore((s) => s.appDisplayVersion);
   const config = useAppStore((s) => s.config);
   const storageStats = useAppStore((s) => s.storageStats);
   const obsState = useAppStore((s) => s.obsState);
+  const uploadJobs = useAppStore((s) => s.uploadJobs);
   const toggleManualRecording = useAppStore((s) => s.toggleManualRecording);
+  const openUploadModal = useAppStore((s) => s.openUploadModal);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [marking, setMarking] = useState(false);
@@ -105,6 +173,7 @@ export function TopBar() {
 
   const hotkey = config?.manual_hotkey?.trim() || 'F8';
   const obsMeta = getObsPillMeta(obsState);
+  const uploadPill = getUploadPillMeta(uploadJobs);
 
   const handleManualMarkClick = async () => {
     if (!isRecording) {
@@ -186,8 +255,33 @@ export function TopBar() {
         </button>
       </div>
 
-      {/* Right: Storage telemetry + OBS status pill */}
+      {/* Right: Background upload pill + Storage telemetry + OBS status pill */}
       <div className="flex items-center gap-3 shrink-0">
+        {uploadPill && (
+          <button
+            type="button"
+            onClick={() => void openUploadModal(null)}
+            title={uploadPill.title}
+            aria-label={uploadPill.label}
+            data-testid="topbar-upload-pill"
+            className={[
+              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors cursor-pointer shrink-0',
+              uploadPill.pillClass,
+            ].join(' ')}
+          >
+            {uploadPill.kind === 'running' && (
+              <Upload className="w-3.5 h-3.5 shrink-0 animate-pulse" aria-hidden="true" />
+            )}
+            {uploadPill.kind === 'completed' && (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            {uploadPill.kind === 'error' && (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="leading-none tabular-nums">{uploadPill.label}</span>
+          </button>
+        )}
+
         <div
           title={`缓存目录: ${cacheLabel} · 素材目录: ${clipsLabel} · 已导出目录: ${exportsLabel}`}
           className="flex items-center gap-1.5 text-[12px] text-slate-400 tabular-nums"

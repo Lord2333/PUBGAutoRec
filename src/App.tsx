@@ -22,6 +22,7 @@ import { MontageView } from '@/components/MontageView';
 import { SettingsModal } from '@/components/SettingsModal';
 import { SparseTimeline } from '@/components/SparseTimeline';
 import { TopBar } from '@/components/TopBar';
+import { UploadModal } from '@/components/UploadModal';
 import { VideoStage } from '@/components/VideoStage';
 import { ipc } from '@/lib/ipc';
 import { findNextPlayableClip } from '@/lib/timelineMath';
@@ -76,6 +77,9 @@ export function App() {
   const obsState = useAppStore((s) => s.obsState);
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const exportJob = useAppStore((s) => s.exportJob);
+  const uploadModalOpen = useAppStore((s) => s.uploadModalOpen);
+  const closeConfirmOpen = useAppStore((s) => s.closeConfirmOpen);
+  const closeConfirmActiveCount = useAppStore((s) => s.closeConfirmActiveCount);
   const toasts = useAppStore((s) => s.toasts);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
@@ -90,9 +94,12 @@ export function App() {
   const updateClipTrim = useAppStore((s) => s.updateClipTrim);
   const toggleManualRecording = useAppStore((s) => s.toggleManualRecording);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const setCloseConfirmOpen = useAppStore((s) => s.setCloseConfirmOpen);
+  const confirmForceExit = useAppStore((s) => s.confirmForceExit);
   const dismissToast = useAppStore((s) => s.dismissToast);
 
   const [seekRequestSec, setSeekRequestSec] = useState<number | null>(null);
+  const [forceExiting, setForceExiting] = useState(false);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
 
   const activeMatch = useMemo(
@@ -139,6 +146,18 @@ export function App() {
         onExportFinished: (finished) => {
           useAppStore.getState().handleExportFinished(finished);
         },
+        onUploadProgress: (progress) => {
+          useAppStore.getState().handleUploadProgress(progress);
+        },
+        onUploadFinished: (finished) => {
+          useAppStore.getState().handleUploadFinished(finished);
+        },
+        onPluginQr: (qr) => {
+          useAppStore.getState().handlePluginQr(qr);
+        },
+        onCloseConfirmNeeded: (evt) => {
+          useAppStore.getState().setCloseConfirmOpen(true, evt.active_count);
+        },
         onWarning: (message) => {
           useAppStore.getState().pushToast('warning', message);
         },
@@ -159,6 +178,23 @@ export function App() {
       unlisten?.();
     };
   }, []);
+
+  useEffect(() => {
+    if (!closeConfirmOpen) {
+      setForceExiting(false);
+    }
+  }, [closeConfirmOpen]);
+
+  useEffect(() => {
+    if (!closeConfirmOpen || forceExiting) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setCloseConfirmOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [closeConfirmOpen, forceExiting, setCloseConfirmOpen]);
 
   // Pause library video playback when switching away from library tab
   useEffect(() => {
@@ -220,7 +256,14 @@ export function App() {
 
   // Global Space key shortcut for library play/pause
   useEffect(() => {
-    if (activeNav !== 'library' || settingsOpen || exportJob !== null || !activeClip) {
+    if (
+      activeNav !== 'library' ||
+      settingsOpen ||
+      exportJob !== null ||
+      uploadModalOpen ||
+      closeConfirmOpen ||
+      !activeClip
+    ) {
       return;
     }
 
@@ -248,7 +291,15 @@ export function App() {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [activeNav, settingsOpen, exportJob, activeClip, handleTogglePlay]);
+  }, [
+    activeNav,
+    settingsOpen,
+    exportJob,
+    uploadModalOpen,
+    closeConfirmOpen,
+    activeClip,
+    handleTogglePlay,
+  ]);
 
   const handleSelectClip = useCallback(
     (clipId: string, seekMatchSec?: number) => {
@@ -356,6 +407,16 @@ export function App() {
   const handleToggleMute = useCallback(() => {
     setMuted(!muted);
   }, [muted, setMuted]);
+
+  const handleConfirmForceExit = useCallback(async () => {
+    if (forceExiting) return;
+    setForceExiting(true);
+    try {
+      await confirmForceExit();
+    } catch {
+      setForceExiting(false);
+    }
+  }, [forceExiting, confirmForceExit]);
 
   const hotkey = config?.manual_hotkey?.trim() || 'F8';
   const isRecording = obsState.state === 'recording';
@@ -527,6 +588,73 @@ export function App() {
 
       <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <ExportProgressModal />
+      <UploadModal />
+
+      {/* Window close guard modal when background uploads are active */}
+      {closeConfirmOpen && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="close-confirm-modal-title"
+          data-testid="close-confirm-modal"
+        >
+          <div className="w-full max-w-md rounded-xl border border-[#F5A623]/25 bg-[#14171F] shadow-2xl overflow-hidden text-slate-100">
+            <div className="flex items-center justify-between border-b border-white/8 px-5 py-4">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[#F5A623]/30 bg-[#F5A623]/12 text-[#F5A623]">
+                  <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                </div>
+                <h2
+                  id="close-confirm-modal-title"
+                  className="text-sm font-semibold tracking-wide text-slate-100 truncate"
+                >
+                  仍有视频正在上传
+                </h2>
+              </div>
+
+              {!forceExiting && (
+                <button
+                  type="button"
+                  onClick={() => setCloseConfirmOpen(false)}
+                  aria-label="关闭确认弹窗"
+                  className="rounded-md p-1 text-slate-400 hover:bg-white/5 hover:text-slate-200 transition-colors cursor-pointer"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+
+            <div className="px-5 py-4">
+              <p className="text-xs leading-relaxed text-slate-300">
+                {`当前有 ${Math.max(1, closeConfirmActiveCount)} 个上传任务正在后台运行。确定取消上传并退出吗？（已导出的本地成片不会被删除）`}
+              </p>
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-white/8 bg-[#0F1116]/60 px-5 py-3.5">
+              <button
+                type="button"
+                disabled={forceExiting}
+                onClick={() => setCloseConfirmOpen(false)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181B23] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-white/20 hover:bg-[#1E222D] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                继续上传
+              </button>
+              <button
+                type="button"
+                disabled={forceExiting}
+                onClick={() => void handleConfirmForceExit()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/15 px-3.5 py-1.5 text-xs font-semibold text-red-300 hover:bg-[#EF4444] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
+              >
+                {forceExiting && (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                )}
+                取消上传并退出
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Dismissible floating toast notifications */}
       {toasts.length > 0 && (

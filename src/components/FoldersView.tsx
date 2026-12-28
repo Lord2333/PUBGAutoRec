@@ -7,6 +7,7 @@ import {
   HardDrive,
   Play,
   RefreshCw,
+  Upload,
   Video,
   X,
 } from 'lucide-react';
@@ -46,6 +47,7 @@ export function FoldersView() {
   const refreshExportedVideos = useAppStore((s) => s.refreshExportedVideos);
   const refreshStorageStats = useAppStore((s) => s.refreshStorageStats);
   const openFolder = useAppStore((s) => s.openFolder);
+  const openUploadModal = useAppStore((s) => s.openUploadModal);
 
   const [refreshing, setRefreshing] = useState(false);
   const [previewVideo, setPreviewVideo] = useState<ExportedVideoInfo | null>(null);
@@ -248,6 +250,14 @@ export function FoldersView() {
                     >
                       <Play className="h-3.5 w-3.5" aria-hidden="true" />
                       预览
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void openUploadModal(video.full_path)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#F5A623]/30 bg-[#181B23] px-3 py-1.5 text-xs font-medium text-[#F5A623] hover:border-[#F5A623]/60 hover:bg-[#F5A623]/15 transition-colors cursor-pointer"
+                    >
+                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                      上传
                     </button>
                     <button
                       type="button"

@@ -1,11 +1,14 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   AppConfig,
   BootstrapState,
+  CloseConfirmNeededEvent,
   ExportedVideoInfo,
   ExportFinishedEvent,
+  ExportMetaRecord,
   ExportProgressEvent,
   ExportRequest,
   ExportStarted,
@@ -15,8 +18,15 @@ import type {
   MontageDraft,
   ObsConnectionState,
   OpenFolderKind,
+  PluginAuthResult,
+  PluginDiscoveryResult,
+  PluginQrEvent,
   StorageStats,
   UpdateClipArgs,
+  UploadFinishedEvent,
+  UploadProgressEvent,
+  UploadRequest,
+  UploadStarted,
 } from '@/types/ipc';
 
 export interface SubscribeEventHandlers {
@@ -26,6 +36,10 @@ export interface SubscribeEventHandlers {
   onExportProgress?: (progress: ExportProgressEvent) => void;
   onExportFinished?: (finished: ExportFinishedEvent) => void;
   onWarning?: (message: string) => void;
+  onUploadProgress?: (progress: UploadProgressEvent) => void;
+  onUploadFinished?: (finished: UploadFinishedEvent) => void;
+  onPluginQr?: (event: PluginQrEvent) => void;
+  onCloseConfirmNeeded?: (event: CloseConfirmNeededEvent) => void;
 }
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -69,6 +83,10 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
     margin_x: 24,
     margin_y: 24,
     opacity: 0.75,
+  },
+  plugins: {
+    ephemeral_auth_on_exit: false,
+    last_plugin_id: null,
   },
 };
 
@@ -128,16 +146,148 @@ export function toAssetUrl(filePath: string): string {
   return filePath;
 }
 
+export function extractFileName(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) {
+    return '';
+  }
+  const parts = trimmed.split(/[\\/]/);
+  return parts[parts.length - 1] ?? trimmed;
+}
+
+function stripFileExtension(fileName: string): string {
+  const dotIdx = fileName.lastIndexOf('.');
+  if (dotIdx > 0) {
+    return fileName.slice(0, dotIdx);
+  }
+  return fileName;
+}
+
+function formatDateYmd(timestampMs?: number | null): string {
+  const date =
+    typeof timestampMs === 'number' && Number.isFinite(timestampMs) && timestampMs > 0
+      ? new Date(timestampMs)
+      : new Date();
+  if (Number.isNaN(date.getTime())) {
+    return '';
+  }
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function renderUploadTemplate(
+  template: string,
+  meta: ExportMetaRecord | null,
+  fileName: string,
+): string {
+  if (!template) {
+    return '';
+  }
+
+  const baseName = extractFileName(fileName || meta?.file_name || '');
+  const stem = stripFileExtension(baseName);
+  const dateStr = formatDateYmd(meta?.created_at_ms);
+
+  const mapVal = meta?.map_name?.trim() || meta?.label?.trim() || '';
+  const killsVal =
+    typeof meta?.kills === 'number' && Number.isFinite(meta.kills)
+      ? String(meta.kills)
+      : '';
+  const rankVal =
+    typeof meta?.rank === 'number' && Number.isFinite(meta.rank)
+      ? String(meta.rank)
+      : '';
+  const titleVal = meta?.label?.trim() || stem;
+
+  let rendered = template;
+  let hadMissingField = false;
+
+  if (mapVal) {
+    rendered = rendered.replace(/\{\{\s*map\s*\}\}/gi, () => mapVal);
+  } else {
+    if (/\{\{\s*map\s*\}\}/i.test(rendered)) {
+      hadMissingField = true;
+    }
+    rendered = rendered.replace(/\{\{\s*map\s*\}\}/gi, '');
+  }
+
+  if (killsVal !== '') {
+    rendered = rendered.replace(/\{\{\s*kills\s*\}\}/gi, () => killsVal);
+  } else {
+    if (/\{\{\s*kills\s*\}\}/i.test(rendered)) {
+      hadMissingField = true;
+    }
+    rendered = rendered.replace(/\{\{\s*kills\s*\}\}杀/gi, '');
+    rendered = rendered.replace(/\{\{\s*kills\s*\}\}/gi, '');
+  }
+
+  if (rankVal !== '') {
+    rendered = rendered.replace(/\{\{\s*rank\s*\}\}/gi, () => rankVal);
+  } else {
+    if (/\{\{\s*rank\s*\}\}/i.test(rendered)) {
+      hadMissingField = true;
+    }
+    rendered = rendered.replace(/#\{\{\s*rank\s*\}\}/gi, '');
+    rendered = rendered.replace(/\{\{\s*rank\s*\}\}/gi, '');
+  }
+
+  rendered = rendered
+    .replace(/\{\{\s*date\s*\}\}/gi, () => dateStr)
+    .replace(/\{\{\s*filename\s*\}\}/gi, () => baseName)
+    .replace(/\{\{\s*title\s*\}\}/gi, () => titleVal);
+
+  if (/\{\{[^}]*\}\}/.test(rendered)) {
+    hadMissingField = true;
+    rendered = rendered.replace(/\{\{[^}]*\}\}/g, '');
+  }
+
+  // Collapse runs of spaces/tabs while preserving intentional newlines
+  rendered = rendered
+    .replace(/[ \t]{2,}/g, ' ')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n[ \t]+/g, '\n')
+    .trim();
+
+  if (hadMissingField) {
+    const separators = ['- ', ' -', '| ', ' |', '/ ', ' /'];
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const sep of separators) {
+        if (rendered.startsWith(sep)) {
+          rendered = rendered.slice(sep.length).trim();
+          changed = true;
+        }
+        if (rendered.endsWith(sep)) {
+          rendered = rendered.slice(0, rendered.length - sep.length).trim();
+          changed = true;
+        }
+      }
+    }
+    if (rendered === '-' || rendered === '|' || rendered === '/') {
+      rendered = '';
+    }
+  }
+
+  if (!rendered && template.trim().length > 0) {
+    return stem || baseName;
+  }
+  return rendered;
+}
+
 function createBrowserFallbackBootstrap(): BootstrapState {
   return {
-    app_display_version: 'alpha0.1',
-    app_semver: '0.1.0-alpha.1',
+    app_display_version: 'alpha0.2',
+    app_semver: '0.2.0-alpha.2',
     config: structuredClone(DEFAULT_APP_CONFIG),
     paths: {
       app_root: '.',
       cache_dir: './cache',
       clips_dir: './clips',
       export_dir: './exports',
+      plugins_dir: './plugins',
       demos_dir: null,
       watermark_image: null,
     },
@@ -243,6 +393,61 @@ export const ipc = {
 
   async triggerManualMark(): Promise<void> {
     return invoke<void>('trigger_manual_mark');
+  },
+
+  async listPlugins(): Promise<PluginDiscoveryResult> {
+    return invoke<PluginDiscoveryResult>('list_plugins');
+  },
+
+  async pluginAuthStatus(pluginId: string): Promise<PluginAuthResult> {
+    return invoke<PluginAuthResult>('plugin_auth_status', { pluginId });
+  },
+
+  async pluginAuthLogin(
+    pluginId: string,
+    authFields: Record<string, unknown>,
+  ): Promise<PluginAuthResult> {
+    return invoke<PluginAuthResult>('plugin_auth_login', {
+      pluginId,
+      authFields,
+    });
+  },
+
+  async cancelPluginAuth(pluginId: string): Promise<void> {
+    return invoke<void>('cancel_plugin_auth', { pluginId });
+  },
+
+  async pluginAuthLogout(pluginId: string): Promise<PluginAuthResult> {
+    return invoke<PluginAuthResult>('plugin_auth_logout', { pluginId });
+  },
+
+  async startUpload(req: UploadRequest): Promise<UploadStarted> {
+    return invoke<UploadStarted>('start_upload', { req });
+  },
+
+  async cancelUpload(jobId: string): Promise<void> {
+    return invoke<void>('cancel_upload', { jobId });
+  },
+
+  async getExportMeta(filePath: string): Promise<ExportMetaRecord | null> {
+    return invoke<ExportMetaRecord | null>('get_export_meta', { filePath });
+  },
+
+  async confirmExitCancelUploads(): Promise<void> {
+    return invoke<void>('confirm_exit_cancel_uploads');
+  },
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (!url) {
+      return;
+    }
+    if (isTauriRuntime()) {
+      await openUrl(url);
+      return;
+    }
+    if (typeof window !== 'undefined') {
+      window.open(url, '_blank', 'noopener,noreferrer');
+    }
   },
 
   async pickDirectory(title?: string): Promise<string | null> {
@@ -351,6 +556,49 @@ export const ipc = {
             cb(msg);
           }
         }),
+      );
+    }
+
+    if (handlers.onUploadProgress) {
+      const cb = handlers.onUploadProgress;
+      unlisteners.push(
+        await listen<UploadProgressEvent>('upload-progress', (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+
+    if (handlers.onUploadFinished) {
+      const cb = handlers.onUploadFinished;
+      unlisteners.push(
+        await listen<UploadFinishedEvent>('upload-finished', (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+
+    if (handlers.onPluginQr) {
+      const cb = handlers.onPluginQr;
+      unlisteners.push(
+        await listen<PluginQrEvent>('plugin-qr', (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+
+    if (handlers.onCloseConfirmNeeded) {
+      const cb = handlers.onCloseConfirmNeeded;
+      unlisteners.push(
+        await listen<CloseConfirmNeededEvent | number>(
+          'close-confirm-needed',
+          (event) => {
+            const payload: CloseConfirmNeededEvent =
+              typeof event.payload === 'number'
+                ? { active_count: event.payload }
+                : event.payload ?? { active_count: 1 };
+            cb(payload);
+          },
+        ),
       );
     }
 

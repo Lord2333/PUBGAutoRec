@@ -2,8 +2,10 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   AppConfig,
   BootstrapState,
+  DiscoveredPlugin,
   MatchClip,
   MatchManifest,
+  PluginManifest,
 } from '@/types/ipc';
 
 const ipcMock = vi.hoisted(() => ({
@@ -24,6 +26,16 @@ const ipcMock = vi.hoisted(() => ({
   openFolder: vi.fn(),
   toggleManualRecording: vi.fn(),
   triggerManualMark: vi.fn(),
+  listPlugins: vi.fn(),
+  pluginAuthStatus: vi.fn(),
+  pluginAuthLogin: vi.fn(),
+  cancelPluginAuth: vi.fn(),
+  pluginAuthLogout: vi.fn(),
+  startUpload: vi.fn(),
+  cancelUpload: vi.fn(),
+  getExportMeta: vi.fn(),
+  confirmExitCancelUploads: vi.fn(),
+  openExternalUrl: vi.fn(),
   pickDirectory: vi.fn(),
   pickImageFile: vi.fn(),
   subscribeEvents: vi.fn(),
@@ -85,6 +97,50 @@ function makeConfig(): AppConfig {
       margin_y: 24,
       opacity: 0.75,
     },
+    plugins: {
+      ephemeral_auth_on_exit: false,
+      last_plugin_id: null,
+    },
+  };
+}
+
+function makePluginManifest(
+  overrides: Partial<PluginManifest> = {},
+): PluginManifest {
+  return {
+    api_version: 1,
+    id: 'pan115',
+    name: '115 网盘',
+    version: '0.2.0',
+    category: 'cloud_drive',
+    description: '扫码直连 115 网盘',
+    runtime: 'native',
+    entry: {
+      windows: 'pan115-uploader.exe',
+      unix: 'pan115-uploader',
+    },
+    args: [],
+    auth: {
+      mode: 'qr_or_cookie',
+      login_fields: [],
+    },
+    upload_fields: [],
+    capabilities: {
+      supports_progress: true,
+      supports_cancel: true,
+    },
+    ...overrides,
+  };
+}
+
+function makeDiscoveredPlugin(
+  overrides: Partial<PluginManifest> = {},
+): DiscoveredPlugin {
+  const manifest = makePluginManifest(overrides);
+  return {
+    manifest,
+    dir: `/app/plugins/${manifest.id}`,
+    entry_path: `/app/plugins/${manifest.id}/${manifest.entry.unix ?? 'plugin'}`,
   };
 }
 
@@ -136,14 +192,15 @@ function makeBootstrapState(
   overrides: Partial<BootstrapState> = {},
 ): BootstrapState {
   return {
-    app_display_version: 'alpha0.1',
-    app_semver: '0.1.0-alpha.1',
+    app_display_version: 'alpha0.2',
+    app_semver: '0.2.0-alpha.2',
     config: makeConfig(),
     paths: {
       app_root: '/app',
       cache_dir: '/app/cache',
       clips_dir: '/app/clips',
       export_dir: '/app/exports',
+      plugins_dir: '/app/plugins',
       demos_dir: '/demos',
       watermark_image: null,
     },
@@ -163,6 +220,7 @@ function makeBootstrapState(
 describe('useAppStore', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    ipcMock.listPlugins.mockResolvedValue({ plugins: [], warnings: [] });
     useAppStore.setState({
       ...INITIAL_STORE_STATE,
       montageDraft: { schema_version: 1, items: [] },
@@ -171,6 +229,16 @@ describe('useAppStore', () => {
       matches: [],
       exportedVideos: [],
       toasts: [],
+      plugins: [],
+      pluginWarnings: [],
+      pluginAuth: {},
+      uploadJobs: {},
+      uploadModalOpen: false,
+      uploadTargetPath: null,
+      uploadTargetMeta: null,
+      activeQr: null,
+      closeConfirmOpen: false,
+      closeConfirmActiveCount: 0,
     });
   });
 
@@ -208,7 +276,7 @@ describe('useAppStore', () => {
     const state = useAppStore.getState();
     expect(state.initialized).toBe(true);
     expect(state.loading).toBe(false);
-    expect(state.appDisplayVersion).toBe('alpha0.1');
+    expect(state.appDisplayVersion).toBe('alpha0.2');
     expect(state.matches.map((m) => m.folder_name)).toEqual([
       newestMatch.folder_name,
       olderMatch.folder_name,
@@ -671,6 +739,7 @@ describe('useAppStore', () => {
         cache_dir: '/app/cache',
         clips_dir: 'D:/PUBG/clips',
         export_dir: 'D:/PUBG/exports',
+        plugins_dir: '/app/plugins',
         demos_dir: '/demos',
         watermark_image: null,
       },
@@ -728,5 +797,666 @@ describe('useAppStore', () => {
     expect(ipcMock.getMontageDraft).not.toHaveBeenCalled();
     expect(ipcMock.listExportedVideos).not.toHaveBeenCalled();
     expect(ipcMock.getStorageStats).not.toHaveBeenCalled();
+  });
+
+  it('background_upload_tracks_multiple_jobs_independently_and_survives_modal_close', async () => {
+    ipcMock.getExportMeta.mockResolvedValueOnce({
+      file_name: 'erangel.mp4',
+      map_name: 'Erangel',
+      kills: 4,
+      rank: 3,
+      label: 'Erangel',
+      created_at_ms: 1798460130000,
+    });
+    ipcMock.startUpload
+      .mockResolvedValueOnce({
+        job_id: 'upload_1',
+        plugin_id: 'pan115',
+        file_path: 'D:\\PUBGAutoRec\\exports\\erangel.mp4',
+      })
+      .mockResolvedValueOnce({
+        job_id: 'upload_2',
+        plugin_id: 'bilibili',
+        file_path: 'D:\\PUBGAutoRec\\exports\\taego.mp4',
+      });
+    ipcMock.cancelUpload.mockResolvedValueOnce(undefined);
+
+    await useAppStore
+      .getState()
+      .openUploadModal('D:\\PUBGAutoRec\\exports\\erangel.mp4');
+    expect(useAppStore.getState().uploadModalOpen).toBe(true);
+    expect(useAppStore.getState().uploadTargetMeta?.map_name).toBe('Erangel');
+
+    await useAppStore.getState().startUpload({
+      plugin_id: 'pan115',
+      file_path: 'D:\\PUBGAutoRec\\exports\\erangel.mp4',
+      fields: { target_cid: '0' },
+    });
+    await useAppStore.getState().startUpload({
+      plugin_id: 'bilibili',
+      file_path: 'D:\\PUBGAutoRec\\exports\\taego.mp4',
+      fields: { title: 'Taego 2杀' },
+    });
+
+    // Closing the modal sends both jobs to background without interrupting them
+    useAppStore.getState().closeUploadModal();
+    expect(useAppStore.getState().uploadModalOpen).toBe(false);
+    expect(Object.keys(useAppStore.getState().uploadJobs)).toEqual([
+      'upload_1',
+      'upload_2',
+    ]);
+
+    useAppStore.getState().handleUploadProgress({
+      job_id: 'upload_1',
+      plugin_id: 'pan115',
+      percent: 40,
+      uploaded_bytes: 40_000_000,
+      total_bytes: 100_000_000,
+      speed_bps: 8_000_000,
+      stage: 'hashing',
+      message: '计算秒传校验中',
+    });
+    useAppStore.getState().handleUploadProgress({
+      job_id: 'upload_2',
+      plugin_id: 'bilibili',
+      percent: 75,
+      uploaded_bytes: 75_000_000,
+      total_bytes: 100_000_000,
+      speed_bps: 5_000_000,
+      stage: 'uploading',
+      message: '分片 3/4',
+    });
+
+    expect(useAppStore.getState().uploadJobs.upload_1).toMatchObject({
+      file_name: 'erangel.mp4',
+      percent: 40,
+      stage: 'hashing',
+      status: 'running',
+    });
+    expect(useAppStore.getState().uploadJobs.upload_2).toMatchObject({
+      file_name: 'taego.mp4',
+      percent: 75,
+      stage: 'uploading',
+      status: 'running',
+    });
+
+    // Job 1 completes in background -> marked unread; Job 2 keeps running independently
+    useAppStore.getState().handleUploadFinished({
+      job_id: 'upload_1',
+      plugin_id: 'pan115',
+      success: true,
+      cancelled: false,
+      url: 'https://115.com/?cid=0',
+      error_code: null,
+      message: '上传成功（秒传）',
+    });
+
+    expect(useAppStore.getState().uploadJobs.upload_1).toMatchObject({
+      status: 'completed',
+      percent: 100,
+      url: 'https://115.com/?cid=0',
+      unread: true,
+    });
+    expect(useAppStore.getState().uploadJobs.upload_2).toMatchObject({
+      status: 'running',
+      percent: 75,
+      unread: false,
+    });
+
+    // Reopening UploadModal from TopBar pill clears unread badge
+    await useAppStore.getState().openUploadModal(null);
+    expect(useAppStore.getState().uploadModalOpen).toBe(true);
+    expect(useAppStore.getState().uploadJobs.upload_1?.unread).toBe(false);
+
+    // Cancelling job 2 invokes backend and updates status cleanly
+    await useAppStore.getState().cancelUpload('upload_2');
+    expect(ipcMock.cancelUpload).toHaveBeenCalledWith('upload_2');
+
+    useAppStore.getState().handleUploadFinished({
+      job_id: 'upload_2',
+      plugin_id: 'bilibili',
+      success: false,
+      cancelled: true,
+      url: null,
+      error_code: 'cancelled',
+      message: '已取消上传',
+    });
+    expect(useAppStore.getState().uploadJobs.upload_2?.status).toBe('cancelled');
+
+    useAppStore.getState().dismissUploadJob('upload_1');
+    expect(useAppStore.getState().uploadJobs.upload_1).toBeUndefined();
+    expect(useAppStore.getState().uploadJobs.upload_2).toBeDefined();
+  });
+
+  it('close_confirm_needed_event_sets_closeConfirmOpen_and_confirmForceExit_invokes_backend', async () => {
+    ipcMock.confirmExitCancelUploads.mockResolvedValueOnce(undefined);
+
+    useAppStore.getState().setCloseConfirmOpen(true, 2);
+    expect(useAppStore.getState().closeConfirmOpen).toBe(true);
+    expect(useAppStore.getState().closeConfirmActiveCount).toBe(2);
+
+    // Dismissing dialog resets count without calling backend
+    useAppStore.getState().setCloseConfirmOpen(false);
+    expect(useAppStore.getState().closeConfirmOpen).toBe(false);
+    expect(useAppStore.getState().closeConfirmActiveCount).toBe(0);
+    expect(ipcMock.confirmExitCancelUploads).not.toHaveBeenCalled();
+
+    // Confirming exit closes dialog and calls confirm_exit_cancel_uploads
+    useAppStore.getState().setCloseConfirmOpen(true, 1);
+    await useAppStore.getState().confirmForceExit();
+    expect(useAppStore.getState().closeConfirmOpen).toBe(false);
+    expect(useAppStore.getState().closeConfirmActiveCount).toBe(0);
+    expect(ipcMock.confirmExitCancelUploads).toHaveBeenCalledTimes(1);
+  });
+
+  it('buffers_early_upload_finished_before_startUpload_resolves', async () => {
+    // Case 1: fast failure fires before ipc.startUpload resolves -> never stuck in running
+    let resolveFailStart!: (val: {
+      job_id: string;
+      plugin_id: string;
+      file_path: string;
+    }) => void;
+    ipcMock.startUpload.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFailStart = resolve;
+        }),
+    );
+
+    const failPromise = useAppStore.getState().startUpload({
+      plugin_id: 'bilibili',
+      file_path: '/app/exports/fail.mp4',
+      fields: {},
+    });
+
+    useAppStore.getState().handleUploadFinished({
+      job_id: 'up_fast_fail',
+      plugin_id: 'bilibili',
+      success: false,
+      cancelled: false,
+      url: null,
+      error_code: 'auth_required',
+      message: '请先扫码登录 B 站',
+    });
+
+    resolveFailStart({
+      job_id: 'up_fast_fail',
+      plugin_id: 'bilibili',
+      file_path: '/app/exports/fail.mp4',
+    });
+    await failPromise;
+
+    expect(useAppStore.getState().uploadJobs.up_fast_fail).toMatchObject({
+      job_id: 'up_fast_fail',
+      status: 'error',
+      error_code: 'auth_required',
+      message: '请先扫码登录 B 站',
+    });
+
+    // Case 2: fast success (e.g. douyin-assist / instant upload) arrives before startUpload resolves
+    let resolveOkStart!: (val: {
+      job_id: string;
+      plugin_id: string;
+      file_path: string;
+    }) => void;
+    ipcMock.startUpload.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveOkStart = resolve;
+        }),
+    );
+
+    const okPromise = useAppStore.getState().startUpload({
+      plugin_id: 'douyin-assist',
+      file_path: '/app/exports/instant.mp4',
+      fields: {},
+    });
+
+    useAppStore.getState().handleUploadProgress({
+      job_id: 'up_fast_ok',
+      plugin_id: 'douyin-assist',
+      percent: 50,
+      uploaded_bytes: 50,
+      total_bytes: 100,
+      speed_bps: 100,
+      stage: 'finalizing',
+      message: '准备打开浏览器',
+    });
+    useAppStore.getState().handleUploadFinished({
+      job_id: 'up_fast_ok',
+      plugin_id: 'douyin-assist',
+      success: true,
+      cancelled: false,
+      url: 'https://creator.douyin.com/creator-micro/content/upload',
+      error_code: null,
+      message: '已复制标题并打开浏览器',
+    });
+
+    resolveOkStart({
+      job_id: 'up_fast_ok',
+      plugin_id: 'douyin-assist',
+      file_path: '/app/exports/instant.mp4',
+    });
+    await okPromise;
+
+    expect(useAppStore.getState().uploadJobs.up_fast_ok).toMatchObject({
+      job_id: 'up_fast_ok',
+      status: 'completed',
+      percent: 100,
+      url: 'https://creator.douyin.com/creator-micro/content/upload',
+    });
+
+    // Case 3: early progress arrives before startUpload resolves -> initial progress preserved
+    let resolveProgStart!: (val: {
+      job_id: string;
+      plugin_id: string;
+      file_path: string;
+    }) => void;
+    ipcMock.startUpload.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveProgStart = resolve;
+        }),
+    );
+
+    const progPromise = useAppStore.getState().startUpload({
+      plugin_id: 'pan115',
+      file_path: '/app/exports/prog.mp4',
+      fields: {},
+    });
+
+    useAppStore.getState().handleUploadProgress({
+      job_id: 'up_early_prog',
+      plugin_id: 'pan115',
+      percent: 33,
+      uploaded_bytes: 33_000,
+      total_bytes: 100_000,
+      speed_bps: 11_000,
+      stage: 'hashing',
+      message: 'SHA1 校验中',
+    });
+
+    resolveProgStart({
+      job_id: 'up_early_prog',
+      plugin_id: 'pan115',
+      file_path: '/app/exports/prog.mp4',
+    });
+    await progPromise;
+
+    expect(useAppStore.getState().uploadJobs.up_early_prog).toMatchObject({
+      job_id: 'up_early_prog',
+      status: 'running',
+      percent: 33,
+      stage: 'hashing',
+      uploaded_bytes: 33_000,
+    });
+  });
+
+  it('bootstrap_refreshes_plugins_silently_without_toast_when_empty_or_failing', async () => {
+    ipcMock.getBootstrapState.mockResolvedValueOnce(makeBootstrapState());
+    ipcMock.listPlugins.mockRejectedValueOnce(new Error('plugins dir missing'));
+
+    await useAppStore.getState().bootstrap();
+
+    const state = useAppStore.getState();
+    expect(state.initialized).toBe(true);
+    expect(state.plugins).toEqual([]);
+    expect(state.toasts).toHaveLength(0);
+  });
+
+  it('plugin_qr_status_preserves_qr_content_and_ephemeral_toggle_refreshes_auth', async () => {
+    const pan115 = makeDiscoveredPlugin({ id: 'pan115' });
+    const douyin = makeDiscoveredPlugin({
+      id: 'douyin-assist',
+      name: '抖音发布助手',
+      category: 'assistant',
+      auth: { mode: 'none', login_fields: [] },
+    });
+
+    ipcMock.getBootstrapState.mockResolvedValueOnce(makeBootstrapState());
+    ipcMock.listPlugins.mockResolvedValueOnce({
+      plugins: [pan115, douyin],
+      warnings: [],
+    });
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().plugins.map((p) => p.id)).toEqual([
+      'pan115',
+      'douyin-assist',
+    ]);
+
+    // QR event followed by qr_status preserves qr_content and hint
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_1',
+      plugin_id: 'pan115',
+      event_type: 'qr',
+      qr_content: 'https://115.com/qr/abc',
+      status: null,
+      hint: '请使用 115 App 扫码',
+      expires_in_sec: 120,
+      message: null,
+    });
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_1',
+      plugin_id: 'pan115',
+      event_type: 'qr_status',
+      qr_content: null,
+      status: 'scanned',
+      hint: null,
+      expires_in_sec: null,
+      message: '已扫码，请在手机确认',
+    });
+
+    expect(useAppStore.getState().activeQr).toMatchObject({
+      session_id: 'sess_1',
+      plugin_id: 'pan115',
+      qr_content: 'https://115.com/qr/abc',
+      hint: '请使用 115 App 扫码',
+      status: 'scanned',
+      message: '已扫码，请在手机确认',
+    });
+
+    // Switching ephemeral_auth_on_exit false -> true refreshes auth statuses for auth-enabled plugins
+    useAppStore.setState({
+      pluginAuth: {
+        pan115: {
+          plugin_id: 'pan115',
+          logged_in: true,
+          account_name: '115_user',
+          message: 'ok',
+        },
+      },
+    });
+    const ephemeralCfg: AppConfig = {
+      ...makeConfig(),
+      plugins: { ephemeral_auth_on_exit: true, last_plugin_id: 'pan115' },
+    };
+    ipcMock.saveAppConfig.mockResolvedValueOnce({
+      config: ephemeralCfg,
+      paths: useAppStore.getState().paths!,
+      warnings: [],
+    });
+    ipcMock.pluginAuthStatus.mockResolvedValueOnce({
+      plugin_id: 'pan115',
+      logged_in: false,
+      account_name: null,
+      message: '已切换为临时会话凭证',
+    });
+
+    await useAppStore.getState().saveConfig(ephemeralCfg);
+
+    expect(ipcMock.pluginAuthStatus).toHaveBeenCalledTimes(1);
+    expect(ipcMock.pluginAuthStatus).toHaveBeenCalledWith('pan115');
+    expect(useAppStore.getState().pluginAuth.pan115?.logged_in).toBe(false);
+    expect(useAppStore.getState().activeQr).toBeNull();
+
+    // Switching ephemeral_auth_on_exit true -> false ALSO clears stale ephemeral auth & refreshes
+    useAppStore.setState({
+      pluginAuth: {
+        pan115: {
+          plugin_id: 'pan115',
+          logged_in: true,
+          account_name: 'ephemeral_temp_user',
+          message: 'logged in temp session',
+        },
+      },
+    });
+    const persistentCfg: AppConfig = {
+      ...ephemeralCfg,
+      plugins: { ephemeral_auth_on_exit: false, last_plugin_id: 'pan115' },
+    };
+    ipcMock.saveAppConfig.mockResolvedValueOnce({
+      config: persistentCfg,
+      paths: useAppStore.getState().paths!,
+      warnings: [],
+    });
+    ipcMock.pluginAuthStatus.mockResolvedValueOnce({
+      plugin_id: 'pan115',
+      logged_in: false,
+      account_name: null,
+      message: '未登录',
+    });
+
+    await useAppStore.getState().saveConfig(persistentCfg);
+
+    expect(ipcMock.pluginAuthStatus).toHaveBeenCalledTimes(2);
+    expect(ipcMock.pluginAuthStatus).toHaveBeenLastCalledWith('pan115');
+    expect(useAppStore.getState().pluginAuth.pan115?.logged_in).toBe(false);
+    expect(useAppStore.getState().pluginAuth.pan115?.account_name).toBeNull();
+  });
+
+  it('loginPlugin_ignores_superseded_resolution_and_orphan_qr_status_after_cancel', async () => {
+    let resolveAttempt1!: (val: {
+      plugin_id: string;
+      logged_in: boolean;
+      account_name: string | null;
+      message: string | null;
+    }) => void;
+    let rejectAttempt2!: (err: Error) => void;
+    let resolveAttempt3!: (val: {
+      plugin_id: string;
+      logged_in: boolean;
+      account_name: string | null;
+      message: string | null;
+    }) => void;
+
+    ipcMock.pluginAuthLogin
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAttempt1 = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((_resolve, reject) => {
+            rejectAttempt2 = reject;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveAttempt3 = resolve;
+          }),
+      );
+    ipcMock.cancelPluginAuth.mockResolvedValue(undefined);
+
+    // Attempt 1 starts and receives QR for sess_1
+    const attempt1 = useAppStore.getState().loginPlugin('bilibili', {});
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_1',
+      plugin_id: 'bilibili',
+      event_type: 'qr',
+      qr_content: 'https://passport.bilibili.com/qr/1',
+      status: 'waiting',
+      hint: '请用 B 站 App 扫码',
+      expires_in_sec: 180,
+      message: null,
+    });
+    expect(useAppStore.getState().activeQr?.qr_content).toBe(
+      'https://passport.bilibili.com/qr/1',
+    );
+
+    // User cancels -> activeQr clears to null
+    await useAppStore.getState().cancelPluginLogin('bilibili');
+    expect(useAppStore.getState().activeQr).toBeNull();
+
+    // Ghost qr_status: "cancelled" arrives AFTER cancel cleared activeQr -> must be ignored
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_1',
+      plugin_id: 'bilibili',
+      event_type: 'qr_status',
+      qr_content: null,
+      status: 'cancelled',
+      hint: null,
+      expires_in_sec: null,
+      message: '已取消扫码',
+    });
+    expect(useAppStore.getState().activeQr).toBeNull();
+
+    // User rapidly starts Attempt 2 and gets live QR sess_2
+    const attempt2 = useAppStore.getState().loginPlugin('bilibili', {});
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_2',
+      plugin_id: 'bilibili',
+      event_type: 'qr',
+      qr_content: 'https://passport.bilibili.com/qr/2',
+      status: 'waiting',
+      hint: '请用 B 站 App 扫码',
+      expires_in_sec: 180,
+      message: null,
+    });
+
+    // Late qr_status from sess_1 (different session_id) must NOT clobber sess_2
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_1',
+      plugin_id: 'bilibili',
+      event_type: 'qr_status',
+      qr_content: null,
+      status: 'cancelled',
+      hint: null,
+      expires_in_sec: null,
+      message: '已取消扫码',
+    });
+    expect(useAppStore.getState().activeQr).toMatchObject({
+      session_id: 'sess_2',
+      qr_content: 'https://passport.bilibili.com/qr/2',
+      status: 'waiting',
+    });
+
+    // Superseded Attempt 1 resolves late -> must NOT wipe sess_2 activeQr, write pluginAuth, or toast
+    resolveAttempt1({
+      plugin_id: 'bilibili',
+      logged_in: false,
+      account_name: null,
+      message: '扫码已取消',
+    });
+    const res1 = await attempt1;
+    expect(res1).toBeNull();
+    expect(useAppStore.getState().activeQr).toMatchObject({
+      session_id: 'sess_2',
+      qr_content: 'https://passport.bilibili.com/qr/2',
+    });
+    expect(useAppStore.getState().pluginAuth.bilibili).toBeUndefined();
+    expect(useAppStore.getState().toasts).toHaveLength(0);
+
+    // Start Attempt 3 superseding Attempt 2, then reject Attempt 2 -> must NOT wipe sess_3 or error toast
+    const attempt3 = useAppStore.getState().loginPlugin('bilibili', {});
+    useAppStore.getState().handlePluginQr({
+      session_id: 'sess_3',
+      plugin_id: 'bilibili',
+      event_type: 'qr',
+      qr_content: 'https://passport.bilibili.com/qr/3',
+      status: 'waiting',
+      hint: '请用 B 站 App 扫码',
+      expires_in_sec: 180,
+      message: null,
+    });
+
+    rejectAttempt2(new Error('old subprocess terminated'));
+    const res2 = await attempt2;
+    expect(res2).toBeNull();
+    expect(useAppStore.getState().activeQr?.session_id).toBe('sess_3');
+    expect(useAppStore.getState().toasts).toHaveLength(0);
+
+    // Current Attempt 3 succeeds cleanly
+    resolveAttempt3({
+      plugin_id: 'bilibili',
+      logged_in: true,
+      account_name: 'UP主测试',
+      message: '绑定成功',
+    });
+    const res3 = await attempt3;
+    expect(res3?.logged_in).toBe(true);
+    expect(useAppStore.getState().pluginAuth.bilibili?.account_name).toBe(
+      'UP主测试',
+    );
+    expect(useAppStore.getState().activeQr).toBeNull();
+    expect(useAppStore.getState().toasts).toHaveLength(1);
+    expect(useAppStore.getState().toasts[0]?.level).toBe('success');
+  });
+
+  it('renderUploadTemplate_replaces_placeholders_and_falls_back_cleanly', async () => {
+    const actualIpc = await vi.importActual<typeof import('@/lib/ipc')>(
+      '@/lib/ipc',
+    );
+    const { renderUploadTemplate } = actualIpc;
+
+    const withMeta = renderUploadTemplate(
+      '{{map}} {{kills}}杀 #{{rank}} - {{filename}} ({{title}})',
+      {
+        file_name: 'clip.mp4',
+        map_name: 'Erangel',
+        kills: 4,
+        rank: 3,
+        label: 'Erangel 吃鸡局',
+        created_at_ms: new Date(2026, 11, 28, 12, 0, 0).getTime(),
+      },
+      'D:\\PUBGAutoRec\\exports\\clip.mp4',
+    );
+    expect(withMeta).toBe('Erangel 4杀 #3 - clip.mp4 (Erangel 吃鸡局)');
+
+    const withZeroKills = renderUploadTemplate(
+      'PUBG {{map}} {{kills}}杀 {{date}}',
+      {
+        file_name: 'zero.mp4',
+        map_name: 'Taego',
+        kills: 0,
+        rank: 15,
+        label: 'Taego',
+        created_at_ms: new Date(2026, 11, 28, 12, 0, 0).getTime(),
+      },
+      'zero.mp4',
+    );
+    expect(withZeroKills).toBe('PUBG Taego 0杀 2026-12-28');
+
+    // Real bilibili & douyin-assist templates with meta = null must have zero dangling 杀 / # / -
+    expect(
+      renderUploadTemplate('PUBG {{map}} {{kills}}杀下饭/高光实录', null, 'clip.mp4'),
+    ).toBe('PUBG 下饭/高光实录');
+    expect(
+      renderUploadTemplate(
+        'PUBGAutoRec 本地录制导出 - {{map}} {{kills}}杀',
+        null,
+        'clip.mp4',
+      ),
+    ).toBe('PUBGAutoRec 本地录制导出');
+    expect(
+      renderUploadTemplate('{{map}} {{kills}}杀实战/下饭时刻', null, 'clip.mp4'),
+    ).toBe('实战/下饭时刻');
+    expect(
+      renderUploadTemplate(
+        '{{map}} {{kills}}杀 #{{rank}} - {{filename}}',
+        null,
+        'D:\\exports\\my_clip.mp4',
+      ),
+    ).toBe('my_clip.mp4');
+
+    // Cross-match montage (map_name: null, kills: null, label set) keeps clean label without dangling 杀
+    expect(
+      renderUploadTemplate(
+        'PUBGAutoRec 本地录制导出 - {{map}} {{kills}}杀',
+        {
+          file_name: 'montage.mp4',
+          map_name: null,
+          kills: null,
+          rank: null,
+          label: '多局合集',
+          created_at_ms: new Date(2026, 11, 28, 12, 0, 0).getTime(),
+        },
+        'montage.mp4',
+      ),
+    ).toBe('PUBGAutoRec 本地录制导出 - 多局合集');
+
+    const withoutMeta = renderUploadTemplate(
+      '{{map}} {{kills}} {{rank}} {{unknown_var}} - {{filename}}',
+      null,
+      'D:\\exports\\my_clip.mp4',
+    );
+    expect(withoutMeta).not.toContain('{{');
+    expect(withoutMeta).not.toContain('}}');
+    expect(withoutMeta).toBe('my_clip.mp4');
+
+    const onlyEmptyVars = renderUploadTemplate('{{map}}', null, 'fallback_clip.mp4');
+    expect(onlyEmptyVars).toBe('fallback_clip');
   });
 });
