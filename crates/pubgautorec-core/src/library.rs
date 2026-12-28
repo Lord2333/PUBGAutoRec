@@ -14,6 +14,8 @@ use crate::AppError;
 
 const EVENTS_FILE_NAME: &str = "events.json";
 const MONTAGE_DRAFT_FILE_NAME: &str = "_montage_draft.json";
+const EXPORT_META_FILE_NAME: &str = "_export_meta.json";
+const MAX_EXPORT_META_ENTRIES: usize = 200;
 const MIN_TRIM_SPAN_SEC: f64 = 0.1;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -132,6 +134,16 @@ pub struct ExportedVideoInfo {
     pub full_path: String,
     pub size_bytes: u64,
     pub modified_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportMetaRecord {
+    pub file_name: String,
+    pub map_name: Option<String>,
+    pub kills: Option<u32>,
+    pub rank: Option<u32>,
+    pub label: String,
+    pub created_at_ms: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -710,6 +722,72 @@ pub fn resolve_clip_paths(
     }
 
     Ok(resolved)
+}
+
+fn extract_export_file_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let from_path = Path::new(trimmed)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(trimmed);
+    from_path
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+fn load_export_meta_entries(export_dir: &Path) -> Vec<ExportMetaRecord> {
+    let meta_path = export_dir.join(EXPORT_META_FILE_NAME);
+    let bytes = match fs::read(&meta_path) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            if err.kind() != ErrorKind::NotFound {
+                warn!("Failed to read export meta at {}: {err}", meta_path.display());
+            }
+            return Vec::new();
+        }
+    };
+
+    match serde_json::from_slice::<Vec<ExportMetaRecord>>(&bytes) {
+        Ok(entries) => entries,
+        Err(err) => {
+            warn!(
+                "Corrupt export meta sidecar at {}, ignoring existing entries: {err}",
+                meta_path.display()
+            );
+            Vec::new()
+        }
+    }
+}
+
+/// Atomically records export metadata into `<export_dir>/_export_meta.json`,
+/// deduplicating by `file_name` (newest first) and capping at the newest 200 entries.
+pub fn record_export_meta(export_dir: &Path, mut entry: ExportMetaRecord) -> Result<(), AppError> {
+    let normalized_name = extract_export_file_name(&entry.file_name)
+        .ok_or_else(|| {
+            AppError::InvalidInput("Export metadata file_name cannot be empty".to_string())
+        })?
+        .to_string();
+    entry.file_name = normalized_name;
+
+    let mut entries = load_export_meta_entries(export_dir);
+    entries.retain(|existing| existing.file_name != entry.file_name);
+    entries.insert(0, entry);
+    entries.truncate(MAX_EXPORT_META_ENTRIES);
+
+    write_json_atomic(export_dir, EXPORT_META_FILE_NAME, &entries)
+}
+
+/// Looks up recorded export metadata by bare file name or full path.
+/// Tolerant of missing or corrupt `_export_meta.json`.
+pub fn find_export_meta(export_dir: &Path, file_name: &str) -> Option<ExportMetaRecord> {
+    let target = extract_export_file_name(file_name)?;
+    load_export_meta_entries(export_dir)
+        .into_iter()
+        .find(|entry| entry.file_name == target)
 }
 
 #[cfg(test)]
@@ -1342,5 +1420,88 @@ mod tests {
         let default_draft = MontageDraft::default();
         assert_eq!(default_draft.schema_version, 1);
         assert!(default_draft.items.is_empty());
+    }
+
+    #[test]
+    fn export_meta_roundtrips_and_caps_at_200_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let export_dir = tmp.path().join("exports");
+
+        // Missing dir/file returns None cleanly
+        assert_eq!(find_export_meta(&export_dir, "missing.mp4"), None);
+
+        for i in 1..=205_u32 {
+            let entry = ExportMetaRecord {
+                file_name: format!("PUBGAutoRec_export_{i:03}.mp4"),
+                map_name: Some(format!("Map_{i}")),
+                kills: Some(i % 20),
+                rank: Some((i % 10) + 1),
+                label: format!("Label_{i}"),
+                created_at_ms: 1_798_460_000_000 + i64::from(i) * 1_000,
+            };
+            record_export_meta(&export_dir, entry).unwrap();
+        }
+
+        // Atomic write should not leave a temp file behind
+        assert!(export_dir.join(EXPORT_META_FILE_NAME).is_file());
+        assert!(!export_dir.join("_export_meta.json.tmp").exists());
+
+        // Entry 205 is present and queryable via bare name, Unix path, and Windows path
+        let found_bare = find_export_meta(&export_dir, "PUBGAutoRec_export_205.mp4").unwrap();
+        assert_eq!(found_bare.map_name.as_deref(), Some("Map_205"));
+        assert_eq!(found_bare.kills, Some(5));
+        assert_eq!(found_bare.rank, Some(6));
+        assert_eq!(found_bare.label, "Label_205");
+
+        let full_unix = export_dir.join("PUBGAutoRec_export_205.mp4");
+        assert_eq!(
+            find_export_meta(&export_dir, full_unix.to_str().unwrap()),
+            Some(found_bare.clone())
+        );
+        assert_eq!(
+            find_export_meta(&export_dir, r"D:\PUBGAutoRec\exports\PUBGAutoRec_export_205.mp4"),
+            Some(found_bare)
+        );
+
+        // Oldest 5 entries evicted; entry 6 retained at cap boundary (200 entries total)
+        assert_eq!(find_export_meta(&export_dir, "PUBGAutoRec_export_001.mp4"), None);
+        assert_eq!(find_export_meta(&export_dir, "PUBGAutoRec_export_005.mp4"), None);
+        assert!(find_export_meta(&export_dir, "PUBGAutoRec_export_006.mp4").is_some());
+        assert_eq!(load_export_meta_entries(&export_dir).len(), 200);
+
+        // Deduplicates by file_name, moving updated record to newest slot without exceeding 200
+        let updated_200 = ExportMetaRecord {
+            file_name: "PUBGAutoRec_export_200.mp4".to_string(),
+            map_name: Some("Erangel".to_string()),
+            kills: Some(12),
+            rank: Some(1),
+            label: "ChickenDinner".to_string(),
+            created_at_ms: 1_798_500_000_000,
+        };
+        record_export_meta(&export_dir, updated_200.clone()).unwrap();
+        let all = load_export_meta_entries(&export_dir);
+        assert_eq!(all.len(), 200);
+        assert_eq!(all[0], updated_200);
+        assert_eq!(
+            find_export_meta(&export_dir, "PUBGAutoRec_export_200.mp4"),
+            Some(updated_200)
+        );
+
+        // Corrupt _export_meta.json returns None gracefully and recovers on next write
+        fs::write(export_dir.join(EXPORT_META_FILE_NAME), b"{corrupt").unwrap();
+        assert_eq!(find_export_meta(&export_dir, "PUBGAutoRec_export_205.mp4"), None);
+        let recovered = ExportMetaRecord {
+            file_name: "PUBGAutoRec_recovered.mp4".to_string(),
+            map_name: Some("Miramar".to_string()),
+            kills: Some(7),
+            rank: Some(2),
+            label: "Miramar".to_string(),
+            created_at_ms: 1_798_500_100_000,
+        };
+        record_export_meta(&export_dir, recovered.clone()).unwrap();
+        assert_eq!(
+            find_export_meta(&export_dir, "PUBGAutoRec_recovered.mp4"),
+            Some(recovered)
+        );
     }
 }

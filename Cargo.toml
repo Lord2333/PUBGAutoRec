@@ -1,7 +1,15 @@
 [workspace]
-members = ["crates/pubgautorec-core", "src-tauri"]
+members = [
+    "crates/pubgautorec-core",
+    "crates/pubgautorec-plugin-sdk",
+    "plugins/webdav",
+    "plugins/pan115",
+    "plugins/bilibili",
+    "plugins/douyin-assist",
+    "src-tauri",
+]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.2.0-alpha.2"
 edition = "2021"

@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "PUBGAutoRec",
-  "version": "0.1.0-alpha.1",
+  "version": "0.2.0-alpha.2",
   "identifier": "com.pubgautorec.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "PUBGAutoRec alpha0.1",
+        "title": "PUBGAutoRec alpha0.2",
         "width": 1280,
         "height": 760,
         "minWidth": 1024,

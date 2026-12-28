@@ -1,5 +1,5 @@
-pub const APP_DISPLAY_VERSION: &str = "alpha0.1";
-pub const APP_SEMVER: &str = "0.1.0-alpha.1";
+pub const APP_DISPLAY_VERSION: &str = "alpha0.2";
+pub const APP_SEMVER: &str = "0.2.0-alpha.2";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -15,6 +15,8 @@ pub enum AppError {
     Ffmpeg(String),
     #[error("OBS error: {0}")]
     Obs(String),
+    #[error("Plugin error: {0}")]
+    Plugin(String),
     #[error("Cancelled")]
     Cancelled,
     #[error("{0}")]
@@ -28,3 +30,4 @@ pub mod library;
 pub mod ffmpeg;
 pub mod obs_controller;
 pub mod recorder_loop;
+pub mod plugins;

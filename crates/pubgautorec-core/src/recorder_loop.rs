@@ -1108,6 +1108,7 @@ mod tests {
             cache_dir,
             clips_dir,
             export_dir,
+            plugins_dir: root.join("plugins"),
             demos_dir: Some(demos_dir),
             watermark_image: None,
         }

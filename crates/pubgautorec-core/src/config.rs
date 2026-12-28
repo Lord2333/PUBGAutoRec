@@ -131,6 +131,13 @@ pub enum RecordResolution {
     Native,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    pub ephemeral_auth_on_exit: bool,
+    pub last_plugin_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -156,6 +163,8 @@ pub struct AppConfig {
     pub default_export_post_sec: u32,
     pub event_windows: EventWindowsConfig,
     pub watermark: WatermarkConfig,
+    #[serde(default)]
+    pub plugins: PluginsConfig,
 }
 
 impl Default for AppConfig {
@@ -183,6 +192,7 @@ impl Default for AppConfig {
             default_export_post_sec: 5,
             event_windows: EventWindowsConfig::default(),
             watermark: WatermarkConfig::default(),
+            plugins: PluginsConfig::default(),
         }
     }
 }
@@ -193,6 +203,7 @@ pub struct ResolvedPaths {
     pub cache_dir: PathBuf,
     pub clips_dir: PathBuf,
     pub export_dir: PathBuf,
+    pub plugins_dir: PathBuf,
     pub demos_dir: Option<PathBuf>,
     pub watermark_image: Option<PathBuf>,
 }
@@ -275,6 +286,7 @@ pub fn resolve_paths(
         &mut warnings,
     )?;
 
+    let plugins_dir = app_root.join("plugins");
     let demos_dir = resolve_demos_dir(app_root, &mut config.pubg_demos_dir, &mut warnings);
     let watermark_image = resolve_watermark_paths(app_root, &mut config.watermark, &mut warnings);
 
@@ -284,6 +296,7 @@ pub fn resolve_paths(
             cache_dir,
             clips_dir,
             export_dir,
+            plugins_dir,
             demos_dir,
             watermark_image,
         },
@@ -557,13 +570,45 @@ mod tests {
             loaded.config.record_resolution,
             RecordResolution::NativeCap1080p
         );
-        assert_eq!(APP_DISPLAY_VERSION, "alpha0.1");
-        assert_eq!(APP_SEMVER, "0.1.0-alpha.1");
+        assert_eq!(APP_DISPLAY_VERSION, "alpha0.2");
+        assert_eq!(APP_SEMVER, "0.2.0-alpha.2");
         assert!(tmp.path().join("config.json").exists());
         assert!(loaded.paths.cache_dir.ends_with("cache") && loaded.paths.cache_dir.is_dir());
         assert!(loaded.paths.clips_dir.ends_with("clips") && loaded.paths.clips_dir.is_dir());
         assert!(loaded.paths.export_dir.ends_with("exports") && loaded.paths.export_dir.is_dir());
+        assert_eq!(loaded.paths.plugins_dir, tmp.path().join("plugins"));
+        assert!(!loaded.paths.plugins_dir.exists());
+        assert_eq!(loaded.config.plugins, PluginsConfig::default());
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn alpha01_config_without_plugins_field_deserializes_with_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Write minimal alpha0.1 config.json omitting "plugins"
+        std::fs::write(
+            tmp.path().join("config.json"),
+            r#"{"schema_version":1,"obs_ws_port":44551}"#,
+        )
+        .unwrap();
+        let loaded = load_or_init_config(tmp.path()).unwrap();
+        assert!(!loaded.config.plugins.ephemeral_auth_on_exit);
+        assert_eq!(loaded.config.plugins.last_plugin_id, None);
+        assert_eq!(loaded.paths.plugins_dir, tmp.path().join("plugins"));
+        assert!(!loaded.paths.plugins_dir.exists());
+
+        // Verify saving & reloading plugins config roundtrips cleanly
+        let mut updated = loaded.config;
+        updated.plugins.ephemeral_auth_on_exit = true;
+        updated.plugins.last_plugin_id = Some("pan115".to_string());
+        save_config(tmp.path(), &updated).unwrap();
+
+        let reloaded = load_or_init_config(tmp.path()).unwrap();
+        assert!(reloaded.config.plugins.ephemeral_auth_on_exit);
+        assert_eq!(
+            reloaded.config.plugins.last_plugin_id.as_deref(),
+            Some("pan115")
+        );
     }
 
     #[test]
