@@ -1,0 +1,28 @@
+# Rust / Cargo / Tauri generated
+target/
+**/*.rs.bk
+src-tauri/gen/schemas/
+
+# Frontend / Node
+node_modules/
+dist/
+dist-portable/
+*.local
+
+# Runtime portable directories & config
+/cache/
+/clips/
+/exports/
+/assets/
+/config.json
+/config.json.tmp
+
+# Build artifacts & archives
+PUBGAutoRec-*-portable.zip
+*.log
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
