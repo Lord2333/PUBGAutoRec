@@ -1,0 +1,234 @@
+import { useEffect, useState } from 'react';
+import { Pin } from 'lucide-react';
+import { ipc } from '@/lib/ipc';
+import { formatMatchClock } from '@/lib/timelineMath';
+import { useAppStore } from '@/store/useAppStore';
+import type { ObsConnectionState } from '@/types/ipc';
+
+function formatStorageCompact(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return '0MB';
+  }
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1024) {
+    if (mb < 1) {
+      return `${mb.toFixed(1)}MB`;
+    }
+    return `${Math.round(mb)}MB`;
+  }
+  const gb = mb / 1024;
+  return `${gb >= 10 ? gb.toFixed(1) : gb.toFixed(2)}GB`;
+}
+
+function getObsPillMeta(obsState: ObsConnectionState): {
+  label: string;
+  pillClass: string;
+  textClass: string;
+  dotClass: string;
+  pulseHalo: boolean;
+  title: string;
+} {
+  switch (obsState.state) {
+    case 'recording':
+      return {
+        label: 'OBS 录制中',
+        pillClass:
+          'bg-[#EF4444]/12 hover:bg-[#EF4444]/18 border-[#EF4444]/35 text-red-300',
+        textClass: 'text-red-400',
+        dotClass: 'bg-[#EF4444]',
+        pulseHalo: true,
+        title: 'OBS 正在录制 — 点击手动停止录制',
+      };
+    case 'idle':
+      return {
+        label: 'OBS 待命',
+        pillClass:
+          'bg-[#1B202A] hover:bg-[#222836] border-white/[0.08] hover:border-[#22C55E]/35',
+        textClass: 'text-[#4ADE80]',
+        dotClass: 'bg-[#22C55E] shadow-[0_0_6px_rgba(34,197,94,0.7)]',
+        pulseHalo: false,
+        title: 'OBS 已就绪待命 — 点击手动开始录制',
+      };
+    case 'connecting':
+      return {
+        label: 'OBS 连接中',
+        pillClass:
+          'bg-[#F5A623]/10 hover:bg-[#F5A623]/15 border-[#F5A623]/30',
+        textClass: 'text-[#F5A623]',
+        dotClass: 'bg-[#F5A623] animate-pulse',
+        pulseHalo: false,
+        title: '正在连接便携 OBS WebSocket...',
+      };
+    case 'disconnected':
+    default:
+      return {
+        label: 'OBS 未连接',
+        pillClass:
+          'bg-[#1B1F29] hover:bg-[#232836] border-white/[0.08]',
+        textClass: 'text-slate-400',
+        dotClass: 'bg-slate-500',
+        pulseHalo: false,
+        title: 'OBS 未连接 — 点击尝试启动/重连',
+      };
+  }
+}
+
+export function TopBar() {
+  const appDisplayVersion = useAppStore((s) => s.appDisplayVersion);
+  const config = useAppStore((s) => s.config);
+  const storageStats = useAppStore((s) => s.storageStats);
+  const obsState = useAppStore((s) => s.obsState);
+  const toggleManualRecording = useAppStore((s) => s.toggleManualRecording);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [marking, setMarking] = useState(false);
+  const [elapsedSec, setElapsedSec] = useState(0);
+
+  const isRecording = obsState.state === 'recording';
+  const recordingStartedAt = isRecording ? obsState.started_at_utc_ms : null;
+
+  useEffect(() => {
+    if (!recordingStartedAt || recordingStartedAt <= 0) {
+      setElapsedSec(0);
+      return;
+    }
+
+    const updateElapsed = () => {
+      const diff = Math.max(0, Math.floor((Date.now() - recordingStartedAt) / 1000));
+      setElapsedSec(diff);
+    };
+
+    updateElapsed();
+    const timer = window.setInterval(updateElapsed, 1000);
+    return () => window.clearInterval(timer);
+  }, [recordingStartedAt]);
+
+  const hotkey = config?.manual_hotkey?.trim() || 'F8';
+  const obsMeta = getObsPillMeta(obsState);
+
+  const handleManualMarkClick = async () => {
+    if (!isRecording) {
+      pushToast('info', `当前未在录制中，请先启动 PUBG 或点击 OBS 开始录制后再按 ${hotkey}`);
+      return;
+    }
+    if (marking) return;
+    setMarking(true);
+    try {
+      await ipc.triggerManualMark();
+    } catch (err) {
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : typeof err === 'string' && err
+            ? err
+            : '触发手动标记失败';
+      pushToast('error', message);
+    } finally {
+      setMarking(false);
+    }
+  };
+
+  const cacheLabel = formatStorageCompact(storageStats.cache_bytes);
+  const clipsLabel = formatStorageCompact(storageStats.clips_bytes);
+  const exportsLabel = formatStorageCompact(storageStats.exports_bytes);
+
+  return (
+    <header className="h-[44px] shrink-0 bg-[#14171F] border-b border-white/[0.08] px-3.5 flex items-center justify-between gap-4 select-none">
+      {/* Left: Brand monogram + name + version + manual mark pill */}
+      <div className="flex items-center gap-2.5 min-w-0">
+        <div className="flex items-center gap-2 shrink-0">
+          <svg
+            width="20"
+            height="20"
+            viewBox="0 0 24 24"
+            fill="none"
+            aria-hidden="true"
+            className="shrink-0"
+          >
+            <path
+              d="M5 3.5H14.2C17.95 3.5 20.5 5.85 20.5 9.35C20.5 12.85 17.95 15.2 14.2 15.2H9.6V20.5H5V3.5ZM9.6 7.3V11.4H13.65C15.1 11.4 16 10.6 16 9.35C16 8.1 15.1 7.3 13.65 7.3H9.6Z"
+              fill="#F5A623"
+            />
+          </svg>
+          <span className="text-[14px] font-bold tracking-tight text-slate-100 leading-none">
+            PUBGAutoRec
+          </span>
+        </div>
+
+        <span
+          title={`版本 ${appDisplayVersion}`}
+          className="px-1.5 py-0.5 rounded text-[10px] font-mono font-medium tracking-wide bg-white/[0.05] text-slate-400 border border-white/[0.08] leading-none shrink-0"
+        >
+          {appDisplayVersion}
+        </span>
+
+        <button
+          type="button"
+          onClick={() => void handleManualMarkClick()}
+          disabled={marking}
+          title={
+            isRecording
+              ? `点击或按全局热键 ${hotkey} 手动标记精彩/下饭瞬间`
+              : `录制中可按 ${hotkey} 或点击此处手动标记`
+          }
+          className={[
+            'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer shrink-0',
+            isRecording
+              ? 'bg-[#1F2430] hover:bg-[#272D3D] border-[#F5A623]/35 hover:border-[#F5A623]/65 text-slate-200'
+              : 'bg-[#1B1F29] hover:bg-[#222735] border-white/[0.08] text-slate-400 hover:text-slate-200',
+          ].join(' ')}
+        >
+          <Pin
+            className={`w-3 h-3 ${isRecording ? 'text-[#F5A623]' : 'text-slate-500'}`}
+            aria-hidden="true"
+          />
+          <span className="tabular-nums">{hotkey} 手动标记</span>
+        </button>
+      </div>
+
+      {/* Right: Storage telemetry + OBS status pill */}
+      <div className="flex items-center gap-3 shrink-0">
+        <div
+          title={`缓存目录: ${cacheLabel} · 素材目录: ${clipsLabel} · 已导出目录: ${exportsLabel}`}
+          className="flex items-center gap-1.5 text-[12px] text-slate-400 tabular-nums"
+        >
+          <span>
+            缓存 <span className="text-slate-300">{cacheLabel}</span>
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
+            ·
+          </span>
+          <span>
+            素材 <span className="text-slate-300">{clipsLabel}</span>
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void toggleManualRecording()}
+          title={obsMeta.title}
+          aria-label={obsMeta.label}
+          className={[
+            'inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors cursor-pointer',
+            obsMeta.pillClass,
+          ].join(' ')}
+        >
+          <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+            {obsMeta.pulseHalo && (
+              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-[#EF4444] opacity-75" />
+            )}
+            <span className={`relative inline-flex rounded-full h-2 w-2 ${obsMeta.dotClass}`} />
+          </span>
+          <span className={`leading-none ${obsMeta.textClass}`}>{obsMeta.label}</span>
+          {isRecording && recordingStartedAt !== null && recordingStartedAt > 0 && (
+            <span className="text-[11px] font-mono text-red-300/90 tabular-nums leading-none">
+              {formatMatchClock(elapsedSec)}
+            </span>
+          )}
+        </button>
+      </div>
+    </header>
+  );
+}
+
+export default TopBar;

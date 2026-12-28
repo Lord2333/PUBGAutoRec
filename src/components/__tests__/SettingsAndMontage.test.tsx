@@ -1,0 +1,477 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+
+const mockIpc = vi.hoisted(() => ({
+  getBootstrapState: vi.fn(),
+  saveAppConfig: vi.fn(),
+  copyWatermarkToPortable: vi.fn(),
+  listMatches: vi.fn(),
+  updateClip: vi.fn(),
+  applyRetainWindow: vi.fn(),
+  deleteClip: vi.fn(),
+  deleteMatch: vi.fn(),
+  getMontageDraft: vi.fn(),
+  saveMontageDraft: vi.fn(),
+  startExport: vi.fn(),
+  cancelExport: vi.fn(),
+  listExportedVideos: vi.fn(),
+  getStorageStats: vi.fn(),
+  openFolder: vi.fn(),
+  toggleManualRecording: vi.fn(),
+  triggerManualMark: vi.fn(),
+  pickDirectory: vi.fn(),
+  pickImageFile: vi.fn(),
+  subscribeEvents: vi.fn(),
+}));
+
+vi.mock('@/lib/ipc', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/ipc')>();
+  return {
+    ...actual,
+    toAssetUrl: vi.fn((filePath: string) => `asset://localhost/${encodeURIComponent(filePath)}`),
+    ipc: mockIpc,
+  };
+});
+
+import { DEFAULT_APP_CONFIG } from '@/lib/ipc';
+import { INITIAL_STORE_STATE, useAppStore } from '@/store/useAppStore';
+import { SettingsModal } from '@/components/SettingsModal';
+import { MontageView } from '@/components/MontageView';
+import type { AppConfig, MatchManifest, ResolvedPaths } from '@/types/ipc';
+
+function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
+  const base = structuredClone(DEFAULT_APP_CONFIG);
+  return {
+    ...base,
+    ...overrides,
+    event_windows: {
+      ...base.event_windows,
+      ...(overrides.event_windows ?? {}),
+    },
+    watermark: {
+      ...base.watermark,
+      ...(overrides.watermark ?? {}),
+    },
+  };
+}
+
+function makePaths(overrides: Partial<ResolvedPaths> = {}): ResolvedPaths {
+  return {
+    app_root: 'D:\\PUBGAutoRec',
+    cache_dir: 'D:\\PUBGAutoRec\\cache',
+    clips_dir: 'D:\\PUBGAutoRec\\clips',
+    export_dir: 'D:\\PUBGAutoRec\\exports',
+    demos_dir: 'C:\\Users\\Netcafe\\AppData\\Local\\TslGame\\Saved\\Demos',
+    watermark_image: null,
+    ...overrides,
+  };
+}
+
+function makeTwoMatches(): MatchManifest[] {
+  return [
+    {
+      schema_version: 1,
+      match_id: 'match-erangel-1',
+      folder_name: '2026-12-28_20-15-30_Erangel_4K_#3',
+      started_at_ms: 1798460130000,
+      map_raw: 'Baltic_Main',
+      map_name: 'Erangel',
+      mode: 'squad-fpp',
+      player_name: 'PlayerA',
+      kills: 4,
+      rank: 3,
+      match_duration_sec: 1660,
+      clips: [
+        {
+          id: 'clip_01',
+          file: 'clip_01.mp4',
+          match_start_sec: 270,
+          match_end_sec: 328,
+          duration_sec: 58,
+          trim_start_sec: 15,
+          trim_end_sec: 53,
+          selected: true,
+          favorite: true,
+          events: [
+            {
+              id: 'evt_1',
+              event_type: 'knockout',
+              match_time_sec: 300,
+              offset_in_clip_sec: 30,
+              actor: 'PlayerA',
+              target: 'EnemyB',
+              self_inflicted: false,
+            },
+            {
+              id: 'evt_2',
+              event_type: 'kill',
+              match_time_sec: 318,
+              offset_in_clip_sec: 48,
+              actor: 'PlayerA',
+              target: 'EnemyB',
+              self_inflicted: false,
+            },
+          ],
+        },
+      ],
+    },
+    {
+      schema_version: 1,
+      match_id: 'match-taego-2',
+      folder_name: '2026-12-28_19-42-10_Taego_2K_#12',
+      started_at_ms: 1798458130000,
+      map_raw: 'Tiger_Main',
+      map_name: 'Taego',
+      mode: 'squad-fpp',
+      player_name: 'PlayerA',
+      kills: 2,
+      rank: 12,
+      match_duration_sec: 1200,
+      clips: [
+        {
+          id: 'clip_02',
+          file: 'clip_02.mp4',
+          match_start_sec: 500,
+          match_end_sec: 545,
+          duration_sec: 45,
+          trim_start_sec: 10,
+          trim_end_sec: 40,
+          selected: true,
+          favorite: false,
+          events: [
+            {
+              id: 'evt_3',
+              event_type: 'death',
+              match_time_sec: 530,
+              offset_in_clip_sec: 30,
+              actor: 'PlayerA',
+              target: 'PlayerA',
+              self_inflicted: true,
+            },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+beforeAll(() => {
+  Object.defineProperty(HTMLMediaElement.prototype, 'play', {
+    configurable: true,
+    value: vi.fn().mockResolvedValue(undefined),
+  });
+  Object.defineProperty(HTMLMediaElement.prototype, 'pause', {
+    configurable: true,
+    value: vi.fn(),
+  });
+});
+
+beforeEach(() => {
+  vi.clearAllMocks();
+
+  const defaultConfig = makeConfig();
+  const defaultPaths = makePaths();
+
+  mockIpc.saveAppConfig.mockImplementation(async (cfg: AppConfig) => ({
+    config: cfg,
+    paths: defaultPaths,
+    warnings: [],
+  }));
+  mockIpc.copyWatermarkToPortable.mockResolvedValue('./assets/watermark.png');
+  mockIpc.saveMontageDraft.mockResolvedValue(undefined);
+  mockIpc.startExport.mockResolvedValue({
+    job_id: 'job_montage_1',
+    output_path: 'D:\\PUBGAutoRec\\exports\\PUBGAutoRec_2026-12-28_Montage.mp4',
+  });
+  mockIpc.subscribeEvents.mockResolvedValue(() => {});
+
+  useAppStore.setState({
+    ...structuredClone(INITIAL_STORE_STATE),
+    initialized: true,
+    config: defaultConfig,
+    paths: defaultPaths,
+    matches: [],
+    montageDraft: { schema_version: 1, items: [] },
+  });
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+describe('SettingsModal', () => {
+  it('returns null when closed', () => {
+    const { container } = render(
+      <SettingsModal isOpen={false} onClose={vi.fn()} />,
+    );
+    expect(container.firstChild).toBeNull();
+  });
+
+  it('toggles watermark text/image modes, copies portable image, updates text & opacity, and saves exact WatermarkConfig', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    mockIpc.pickImageFile.mockResolvedValue('C:\\Users\\Netcafe\\Downloads\\brand.png');
+    mockIpc.copyWatermarkToPortable.mockResolvedValue('./assets/watermark.png');
+
+    render(<SettingsModal isOpen={true} onClose={onClose} />);
+
+    // Version badge in footer matches alpha0.1 (0.1.0-alpha.1)
+    expect(screen.getByText('PUBGAutoRec alpha0.1 (0.1.0-alpha.1)')).toBeInTheDocument();
+
+    // Switch to 自定义水印 tab
+    await user.click(screen.getByRole('tab', { name: /自定义水印/ }));
+
+    // Enable watermark
+    const enableToggle = screen.getByLabelText(/启用水印/);
+    expect(enableToggle).not.toBeChecked();
+    await user.click(enableToggle);
+    expect(enableToggle).toBeChecked();
+
+    // Default mode is 文字水印 -> text fields visible, image fields absent
+    expect(screen.getByLabelText('水印文字')).toBeInTheDocument();
+    expect(screen.getByLabelText('字号')).toBeInTheDocument();
+    expect(screen.getByLabelText('文字颜色')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /选择图片/ })).not.toBeInTheDocument();
+
+    // Switch to 图片水印 -> image fields visible, text fields absent
+    await user.click(screen.getByRole('button', { name: /图片水印/ }));
+    expect(screen.queryByLabelText('水印文字')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /选择图片/ })).toBeInTheDocument();
+    expect(screen.getByLabelText(/复制到便携目录/)).toBeChecked();
+    const scaleSlider = screen.getByLabelText(/宽度缩放 %/);
+    expect(scaleSlider).toBeInTheDocument();
+
+    // Pick image while portable copy is enabled -> invokes copyWatermarkToPortable
+    await user.click(screen.getByRole('button', { name: /选择图片/ }));
+    await waitFor(() => {
+      expect(mockIpc.copyWatermarkToPortable).toHaveBeenCalledWith(
+        'C:\\Users\\Netcafe\\Downloads\\brand.png',
+      );
+    });
+    expect(screen.getByLabelText('水印图片路径')).toHaveValue('./assets/watermark.png');
+
+    // Preview must resolve against allowlisted portable path (with native OS separators), not raw Downloads path
+    const previewImg = within(screen.getByTestId('watermark-preview')).getByAltText('水印预览');
+    expect(previewImg).toHaveAttribute(
+      'src',
+      `asset://localhost/${encodeURIComponent('D:\\PUBGAutoRec\\assets\\watermark.png')}`,
+    );
+
+    // Adjust image width scale %
+    fireEvent.change(scaleSlider, { target: { value: '20' } });
+
+    // Switch back to 文字水印 -> text fields restored
+    await user.click(screen.getByRole('button', { name: /文字水印/ }));
+    const textInput = screen.getByLabelText('水印文字');
+    await user.clear(textInput);
+    await user.type(textInput, '下饭时刻');
+
+    const fontSizeInput = screen.getByLabelText('字号');
+    fireEvent.change(fontSizeInput, { target: { value: '36' } });
+
+    const colorInput = screen.getByLabelText('文字颜色');
+    fireEvent.change(colorInput, { target: { value: '#F5A623' } });
+
+    // Position top_left, margins, and opacity 60% -> 0.6
+    await user.click(screen.getByRole('button', { name: '左上' }));
+    fireEvent.change(screen.getByLabelText('横向边距'), { target: { value: '32' } });
+    fireEvent.change(screen.getByLabelText('纵向边距'), { target: { value: '18' } });
+    const opacitySlider = screen.getByLabelText('透明度');
+    fireEvent.change(opacitySlider, { target: { value: '60' } });
+
+    // Live 16:9 mini preview shows updated watermark text
+    const preview = screen.getByTestId('watermark-preview');
+    expect(within(preview).getByText('下饭时刻')).toBeInTheDocument();
+
+    // Click 保存设置 and assert exact WatermarkConfig sent to ipc.saveAppConfig
+    await user.click(screen.getByRole('button', { name: /保存设置/ }));
+
+    await waitFor(() => {
+      expect(mockIpc.saveAppConfig).toHaveBeenCalledTimes(1);
+    });
+
+    const savedArg = mockIpc.saveAppConfig.mock.calls[0][0] as AppConfig;
+    expect(savedArg.watermark).toEqual({
+      enabled: true,
+      mode: 'text',
+      text: '下饭时刻',
+      font_size: 36,
+      color: '#F5A623',
+      font_path: null,
+      image_path: './assets/watermark.png',
+      scale_percent: 20,
+      position: 'top_left',
+      margin_x: 32,
+      margin_y: 18,
+      opacity: 0.6,
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('resets custom directories to portable defaults and updates recording/event settings', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    useAppStore.setState({
+      config: makeConfig({
+        cache_dir: 'E:\\CustomCache',
+        clips_dir: 'E:\\CustomClips',
+        export_dir: 'E:\\CustomExports',
+        pubg_demos_dir: 'E:\\CustomDemos',
+      }),
+    });
+
+    render(<SettingsModal isOpen={true} onClose={onClose} />);
+
+    // Browse button invokes ipc.pickDirectory
+    mockIpc.pickDirectory.mockResolvedValueOnce('F:\\NetcafeCache');
+    await user.click(screen.getByRole('button', { name: /浏览 缓存目录/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('textbox', { name: /^缓存目录/ })).toHaveValue('F:\\NetcafeCache');
+    });
+
+    // Reset portable paths on tab 1
+    await user.click(screen.getByRole('button', { name: /恢复默认便携路径/ }));
+    expect(screen.getByRole('textbox', { name: /^缓存目录/ })).toHaveValue('./cache');
+    expect(screen.getByRole('textbox', { name: /^素材目录/ })).toHaveValue('./clips');
+    expect(screen.getByRole('textbox', { name: /^导出目录/ })).toHaveValue('./exports');
+    expect(screen.getByRole('textbox', { name: /^PUBG 回放目录/ })).toHaveValue('');
+
+    // Switch to 事件与粗剪 and update merge_gap_sec
+    await user.click(screen.getByRole('tab', { name: /事件与粗剪/ }));
+    fireEvent.change(screen.getByLabelText('相邻事件自动合并间隔'), {
+      target: { value: '30' },
+    });
+
+    // Switch to 录制与热键 and switch capture mode to display
+    await user.click(screen.getByRole('tab', { name: /录制与热键/ }));
+    await user.click(screen.getByRole('button', { name: /显示器捕获/ }));
+
+    await user.click(screen.getByRole('button', { name: /保存设置/ }));
+
+    await waitFor(() => {
+      expect(mockIpc.saveAppConfig).toHaveBeenCalledTimes(1);
+    });
+    const savedArg = mockIpc.saveAppConfig.mock.calls[0][0] as AppConfig;
+    expect(savedArg.cache_dir).toBe('./cache');
+    expect(savedArg.clips_dir).toBe('./clips');
+    expect(savedArg.export_dir).toBe('./exports');
+    expect(savedArg.pubg_demos_dir).toBeNull();
+    expect(savedArg.merge_gap_sec).toBe(30);
+    expect(savedArg.capture_mode).toBe('display');
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('MontageView', () => {
+  it('adds clips from 2 matches, reorders item 2 up, trims locally without calling updateClip, and exports in reordered sequence', async () => {
+    const user = userEvent.setup();
+    const matches = makeTwoMatches();
+
+    useAppStore.setState({
+      matches,
+      activeMatchFolder: matches[0].folder_name,
+      activeClipId: matches[0].clips[0].id,
+      montageDraft: { schema_version: 1, items: [] },
+    });
+
+    render(<MontageView />);
+
+    // Add clip_01 from Match 1 (Erangel)
+    const match1Card = screen.getByTestId(
+      'montage-source-2026-12-28_20-15-30_Erangel_4K_#3-clip_01',
+    );
+    await user.click(within(match1Card).getByRole('button', { name: /\+ 加入合集/ }));
+
+    // Add clip_02 from Match 2 (Taego)
+    const match2Card = screen.getByTestId(
+      'montage-source-2026-12-28_19-42-10_Taego_2K_#12-clip_02',
+    );
+    await user.click(within(match2Card).getByRole('button', { name: /\+ 加入合集/ }));
+
+    // Verify 2 items in queue in original order [clip_01, clip_02]
+    await waitFor(() => {
+      expect(useAppStore.getState().montageDraft.items).toHaveLength(2);
+    });
+    const initialQueueItems = screen.getAllByTestId(/^montage-item-/);
+    expect(initialQueueItems).toHaveLength(2);
+    expect(initialQueueItems[0]).toHaveAttribute('data-clip-id', 'clip_01');
+    expect(initialQueueItems[1]).toHaveAttribute('data-clip-id', 'clip_02');
+
+    // Move item #2 (clip_02) UP -> queue becomes [clip_02, clip_01]
+    const moveUpItem2 = within(initialQueueItems[1]).getByRole('button', { name: /上移/ });
+    await user.click(moveUpItem2);
+
+    await waitFor(() => {
+      const reordered = screen.getAllByTestId(/^montage-item-/);
+      expect(reordered[0]).toHaveAttribute('data-clip-id', 'clip_02');
+      expect(reordered[1]).toHaveAttribute('data-clip-id', 'clip_01');
+    });
+
+    // Adjust local trim on item #1 (clip_02, duration 45s, originally [10, 40]) to [5, 32]
+    const firstQueueItem = screen.getAllByTestId(/^montage-item-/)[0];
+    const startSlider = within(firstQueueItem).getByLabelText('#1 起始位置');
+    const endSlider = within(firstQueueItem).getByLabelText('#1 结束位置');
+    fireEvent.change(startSlider, { target: { value: '5' } });
+    fireEvent.change(endSlider, { target: { value: '32' } });
+
+    await waitFor(() => {
+      const items = useAppStore.getState().montageDraft.items;
+      expect(items[0].clip_id).toBe('clip_02');
+      expect(items[0].trim_start_sec).toBe(5);
+      expect(items[0].trim_end_sec).toBe(32);
+    });
+
+    // Click 合成导出合集 MP4
+    await user.click(screen.getByRole('button', { name: /合成导出合集 MP4/ }));
+
+    await waitFor(() => {
+      expect(mockIpc.startExport).toHaveBeenCalledTimes(1);
+    });
+
+    // CRITICAL ISOLATION ASSERTIONS:
+    // 1. saveMontageDraft was called for add / reorder / local trim
+    expect(mockIpc.saveMontageDraft).toHaveBeenCalled();
+    const lastSavedDraft =
+      mockIpc.saveMontageDraft.mock.calls[mockIpc.saveMontageDraft.mock.calls.length - 1][0];
+    expect(lastSavedDraft.schema_version).toBe(1);
+    expect(lastSavedDraft.items.map((i: { clip_id: string }) => i.clip_id)).toEqual([
+      'clip_02',
+      'clip_01',
+    ]);
+    expect(lastSavedDraft.items[0].trim_start_sec).toBe(5);
+    expect(lastSavedDraft.items[0].trim_end_sec).toBe(32);
+
+    // 2. updateClip was NEVER called on source matches!
+    expect(mockIpc.updateClip).not.toHaveBeenCalled();
+
+    // 3. Source match clip_02 keeps its original trim [10, 40] untouched
+    const sourceTaegoClip = useAppStore
+      .getState()
+      .matches.find((m) => m.folder_name === '2026-12-28_19-42-10_Taego_2K_#12')
+      ?.clips.find((c) => c.id === 'clip_02');
+    expect(sourceTaegoClip?.trim_start_sec).toBe(10);
+    expect(sourceTaegoClip?.trim_end_sec).toBe(40);
+
+    // 4. startExport was called with segments in the exact reordered sequence & local trim
+    expect(mockIpc.startExport).toHaveBeenCalledWith({
+      label: 'Montage',
+      segments: [
+        {
+          match_folder: '2026-12-28_19-42-10_Taego_2K_#12',
+          clip_id: 'clip_02',
+          trim_start_sec: 5,
+          trim_end_sec: 32,
+        },
+        {
+          match_folder: '2026-12-28_20-15-30_Erangel_4K_#3',
+          clip_id: 'clip_01',
+          trim_start_sec: 15,
+          trim_end_sec: 53,
+        },
+      ],
+    });
+  });
+});

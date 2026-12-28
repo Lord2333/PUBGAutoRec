@@ -1,0 +1,1454 @@
+import { useEffect, useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  Check,
+  FolderOpen,
+  HardDrive,
+  Image as ImageIcon,
+  Keyboard,
+  RotateCcw,
+  Save,
+  Scissors,
+  Settings,
+  Stamp,
+  Type,
+  Video,
+  X,
+} from 'lucide-react';
+import { ipc, joinPath, toAssetUrl } from '@/lib/ipc';
+import { useAppStore } from '@/store/useAppStore';
+import type {
+  AppConfig,
+  CaptureMode,
+  EventWindow,
+  EventWindowsConfig,
+  RecordResolution,
+  WatermarkConfig,
+  WatermarkMode,
+  WatermarkPosition,
+} from '@/types/ipc';
+
+export interface SettingsModalProps {
+  isOpen: boolean;
+  onClose: () => void;
+}
+
+type SettingsTab = 'storage' | 'events' | 'recording' | 'watermark';
+type EventWindowKey = keyof EventWindowsConfig;
+
+const TABS: Array<{ id: SettingsTab; label: string; icon: typeof HardDrive }> = [
+  { id: 'storage', label: '存储路径', icon: HardDrive },
+  { id: 'events', label: '事件与粗剪', icon: Scissors },
+  { id: 'recording', label: '录制与热键', icon: Video },
+  { id: 'watermark', label: '自定义水印', icon: Stamp },
+];
+
+const EVENT_ROWS: Array<{
+  key: EventWindowKey;
+  label: string;
+  desc: string;
+  dotClass: string;
+}> = [
+  {
+    key: 'knockout',
+    label: '击倒敌人',
+    desc: '自己击倒敌方玩家时触发粗剪',
+    dotClass: 'bg-emerald-400',
+  },
+  {
+    key: 'kill',
+    label: '击杀敌人',
+    desc: '自己淘汰敌方玩家时触发粗剪',
+    dotClass: 'bg-[#F5A623]',
+  },
+  {
+    key: 'knocked',
+    label: '自己被击倒',
+    desc: '被击倒或自伤倒地（下饭素材）',
+    dotClass: 'bg-orange-400',
+  },
+  {
+    key: 'death',
+    label: '自己阵亡',
+    desc: '阵亡成盒、自雷、摔死或毒死',
+    dotClass: 'bg-red-500',
+  },
+  {
+    key: 'manual',
+    label: '手动标记',
+    desc: '游戏过程中按下手动热键打点',
+    dotClass: 'bg-sky-400',
+  },
+];
+
+const WATERMARK_POSITIONS: Array<{
+  value: WatermarkPosition;
+  label: string;
+}> = [
+  { value: 'top_left', label: '左上' },
+  { value: 'top_right', label: '右上' },
+  { value: 'bottom_left', label: '左下' },
+  { value: 'bottom_right', label: '右下' },
+];
+
+function cloneConfig(cfg: AppConfig): AppConfig {
+  return {
+    ...cfg,
+    event_windows: {
+      knockout: { ...cfg.event_windows.knockout },
+      kill: { ...cfg.event_windows.kill },
+      knocked: { ...cfg.event_windows.knocked },
+      death: { ...cfg.event_windows.death },
+      manual: { ...cfg.event_windows.manual },
+    },
+    watermark: { ...cfg.watermark },
+  };
+}
+
+function clampInt(raw: string, min: number, max: number, fallback: number): number {
+  const parsed = Number.parseInt(raw, 10);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.max(min, Math.min(max, parsed));
+}
+
+function normalizeHexColor(value: string): string {
+  return /^#[0-9a-fA-F]{6}$/.test(value) ? value : '#ffffff';
+}
+
+function isAbsoluteOrUrl(value: string): boolean {
+  return /^(?:[a-zA-Z]:[\\/]|[\\/]|https?:|asset:|data:|blob:)/i.test(value);
+}
+
+function resolvePreviewImagePath(
+  imagePath: string | null,
+  pickedLocalPath: string | null,
+  savedImagePath: string | null,
+  resolvedSavedPath: string | null,
+  appRoot: string | null,
+): string | null {
+  if (!imagePath || imagePath.trim().length === 0) return null;
+  if (pickedLocalPath) {
+    return toAssetUrl(pickedLocalPath);
+  }
+  if (imagePath === savedImagePath && resolvedSavedPath) {
+    return toAssetUrl(resolvedSavedPath);
+  }
+  const trimmed = imagePath.trim();
+  if (!isAbsoluteOrUrl(trimmed) && appRoot) {
+    const cleanRel = trimmed.replace(/^\.[\\/]+/, '');
+    return toAssetUrl(joinPath(appRoot, cleanRel));
+  }
+  return toAssetUrl(trimmed);
+}
+
+function ToggleRow({
+  id,
+  label,
+  description,
+  checked,
+  onChange,
+}: {
+  id: string;
+  label: string;
+  description?: string;
+  checked: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <label
+      htmlFor={id}
+      className="flex items-center justify-between gap-4 rounded-lg border border-white/8 bg-[#14171F]/70 px-3.5 py-2.5 cursor-pointer hover:border-white/15 transition-colors"
+    >
+      <div className="min-w-0">
+        <div className="text-sm font-medium text-slate-100">{label}</div>
+        {description && (
+          <div className="text-xs text-slate-400 mt-0.5 leading-relaxed">{description}</div>
+        )}
+      </div>
+      <div className="relative inline-flex items-center shrink-0">
+        <input
+          id={id}
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="peer sr-only"
+        />
+        <span className="h-5 w-9 rounded-full bg-white/15 transition-colors peer-checked:bg-[#F5A623] peer-focus-visible:ring-2 peer-focus-visible:ring-[#F5A623]/70" />
+        <span className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform peer-checked:translate-x-4" />
+      </div>
+    </label>
+  );
+}
+
+export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
+  const config = useAppStore((s) => s.config);
+  const paths = useAppStore((s) => s.paths);
+  const appDisplayVersion = useAppStore((s) => s.appDisplayVersion);
+  const appSemver = useAppStore((s) => s.appSemver);
+  const saveConfig = useAppStore((s) => s.saveConfig);
+  const copyWatermarkToPortable = useAppStore((s) => s.copyWatermarkToPortable);
+
+  const [activeTab, setActiveTab] = useState<SettingsTab>('storage');
+  const [draft, setDraft] = useState<AppConfig | null>(() =>
+    config ? cloneConfig(config) : null,
+  );
+  const [copyToPortable, setCopyToPortable] = useState(true);
+  const [pickedLocalImage, setPickedLocalImage] = useState<string | null>(null);
+  const [copyingImage, setCopyingImage] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (isOpen && config) {
+      setDraft(cloneConfig(config));
+      setPickedLocalImage(null);
+      setErrorMsg(null);
+    }
+  }, [isOpen, config]);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape' && !saving) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isOpen, saving, onClose]);
+
+  const activeDraft = draft ?? (config ? cloneConfig(config) : null);
+
+  const previewImageUrl = useMemo(() => {
+    if (!activeDraft || !config) return null;
+    return resolvePreviewImagePath(
+      activeDraft.watermark.image_path,
+      pickedLocalImage,
+      config.watermark.image_path,
+      paths?.watermark_image ?? null,
+      paths?.app_root ?? null,
+    );
+  }, [activeDraft, config, pickedLocalImage, paths]);
+
+  if (!isOpen || !config || !activeDraft) {
+    return null;
+  }
+
+  const updateDraft = (updater: (prev: AppConfig) => AppConfig) => {
+    setDraft((prev) => updater(prev ?? cloneConfig(config)));
+  };
+
+  const updateEventWindow = (key: EventWindowKey, patch: Partial<EventWindow>) => {
+    updateDraft((prev) => ({
+      ...prev,
+      event_windows: {
+        ...prev.event_windows,
+        [key]: {
+          ...prev.event_windows[key],
+          ...patch,
+        },
+      },
+    }));
+  };
+
+  const updateWatermark = (patch: Partial<WatermarkConfig>) => {
+    updateDraft((prev) => ({
+      ...prev,
+      watermark: {
+        ...prev.watermark,
+        ...patch,
+      },
+    }));
+  };
+
+  const handleBrowseDir = async (
+    field: 'cache_dir' | 'clips_dir' | 'export_dir' | 'pubg_demos_dir',
+    title: string,
+  ) => {
+    try {
+      const picked = await ipc.pickDirectory(title);
+      if (picked) {
+        updateDraft((prev) => ({
+          ...prev,
+          [field]: picked,
+        }));
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '选择文件夹失败');
+    }
+  };
+
+  const handleResetPortablePaths = () => {
+    updateDraft((prev) => ({
+      ...prev,
+      cache_dir: './cache',
+      clips_dir: './clips',
+      export_dir: './exports',
+      pubg_demos_dir: null,
+    }));
+  };
+
+  const handlePickWatermarkImage = async () => {
+    setErrorMsg(null);
+    try {
+      const picked = await ipc.pickImageFile('选择水印图片');
+      if (!picked) return;
+      if (copyToPortable) {
+        setCopyingImage(true);
+        try {
+          const portablePath = await copyWatermarkToPortable(picked);
+          if (portablePath) {
+            setPickedLocalImage(null);
+            updateWatermark({ image_path: portablePath });
+          } else {
+            setPickedLocalImage(picked);
+            updateWatermark({ image_path: picked });
+          }
+        } finally {
+          setCopyingImage(false);
+        }
+      } else {
+        setPickedLocalImage(picked);
+        updateWatermark({ image_path: picked });
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '选择或复制水印图片失败');
+    }
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const sanitized: AppConfig = {
+        ...activeDraft,
+        cache_dir: activeDraft.cache_dir.trim() || './cache',
+        clips_dir: activeDraft.clips_dir.trim() || './clips',
+        export_dir: activeDraft.export_dir.trim() || './exports',
+        pubg_demos_dir: activeDraft.pubg_demos_dir?.trim() || null,
+        player_nickname_override: activeDraft.player_nickname_override?.trim() || null,
+        manual_hotkey: activeDraft.manual_hotkey.trim() || 'F8',
+        watermark: {
+          ...activeDraft.watermark,
+          font_path: activeDraft.watermark.font_path?.trim() || null,
+          image_path: activeDraft.watermark.image_path?.trim() || null,
+        },
+      };
+      await saveConfig(sanitized);
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '保存设置失败，请重试');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const wm = activeDraft.watermark;
+  const opacityPercent = Math.round(Math.max(0, Math.min(1, wm.opacity)) * 100);
+
+  const previewPositionStyle = (() => {
+    const mx = `${Math.min(40, (wm.margin_x / 1920) * 100).toFixed(2)}%`;
+    const my = `${Math.min(40, (wm.margin_y / 1080) * 100).toFixed(2)}%`;
+    switch (wm.position) {
+      case 'top_left':
+        return { top: my, left: mx };
+      case 'top_right':
+        return { top: my, right: mx };
+      case 'bottom_left':
+        return { bottom: my, left: mx };
+      case 'bottom_right':
+      default:
+        return { bottom: my, right: mx };
+    }
+  })();
+
+  const displayVersion = appDisplayVersion || 'alpha0.1';
+  const semver = appSemver || '0.1.0-alpha.1';
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 backdrop-blur-sm p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !saving) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="系统设置"
+        className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl bg-[#14171F] border border-white/10 shadow-2xl overflow-hidden text-slate-100"
+      >
+        {/* Header */}
+        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/8 bg-[#10131A]">
+          <div className="flex items-center gap-3">
+            <div className="h-8 w-8 rounded-lg bg-[#F5A623]/15 border border-[#F5A623]/30 flex items-center justify-center text-[#F5A623]">
+              <Settings className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-base font-semibold text-white leading-tight">系统设置</h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                所有配置保存在程序根目录 config.json，支持 U 盘随身携带
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={saving}
+            aria-label="关闭设置"
+            className="h-8 w-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white hover:bg-white/8 transition-colors disabled:opacity-40"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* 4-Tab Bar */}
+        <div
+          role="tablist"
+          aria-label="设置分类"
+          className="flex items-center gap-1 px-5 pt-2 border-b border-white/8 bg-[#10131A]/70 overflow-x-auto"
+        >
+          {TABS.map((tab) => {
+            const Icon = tab.icon;
+            const active = activeTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setActiveTab(tab.id)}
+                className={`relative flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-t-lg transition-colors whitespace-nowrap ${
+                  active
+                    ? 'text-[#F5A623] bg-[#14171F]'
+                    : 'text-slate-400 hover:text-slate-200 hover:bg-white/4'
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                <span>{tab.label}</span>
+                {active && (
+                  <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#F5A623] rounded-full" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Tab Body */}
+        <div role="tabpanel" className="flex-1 overflow-y-auto p-5 space-y-4">
+          {/* Tab 1: 存储路径 */}
+          {activeTab === 'storage' && (
+            <>
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="text-sm font-semibold text-white">目录路径配置</h3>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      默认使用相对路径实现绿色便携；如修改盘符在另一台电脑不存在将自动回退默认目录
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleResetPortablePaths}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    恢复默认便携路径
+                  </button>
+                </div>
+
+                <div className="space-y-3">
+                  {(
+                    [
+                      {
+                        field: 'cache_dir',
+                        id: 'cfg-cache-dir',
+                        label: '缓存目录 (cache_dir)',
+                        placeholder: './cache',
+                        hint: paths?.cache_dir
+                          ? `当前解析：${paths.cache_dir}`
+                          : '暂存整局 OBS 录制原片',
+                        dialogTitle: '选择缓存目录',
+                      },
+                      {
+                        field: 'clips_dir',
+                        id: 'cfg-clips-dir',
+                        label: '素材目录 (clips_dir)',
+                        placeholder: './clips',
+                        hint: paths?.clips_dir
+                          ? `当前解析：${paths.clips_dir}`
+                          : '按对局归档粗剪片段与 events.json',
+                        dialogTitle: '选择素材目录',
+                      },
+                      {
+                        field: 'export_dir',
+                        id: 'cfg-export-dir',
+                        label: '导出目录 (export_dir)',
+                        placeholder: './exports',
+                        hint: paths?.export_dir
+                          ? `当前解析：${paths.export_dir}`
+                          : '存放精剪合成导出的最终 MP4',
+                        dialogTitle: '选择导出目录',
+                      },
+                      {
+                        field: 'pubg_demos_dir',
+                        id: 'cfg-demos-dir',
+                        label: 'PUBG 回放目录 (pubg_demos_dir，可选)',
+                        placeholder: '留空自动检测 %LOCALAPPDATA%\\TslGame\\Saved\\Demos',
+                        hint: paths?.demos_dir
+                          ? `当前解析：${paths.demos_dir}`
+                          : '留空时运行时自动探测系统 PUBG Demos 目录',
+                        dialogTitle: '选择 PUBG Demos 回放目录',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const value =
+                      item.field === 'pubg_demos_dir'
+                        ? activeDraft.pubg_demos_dir ?? ''
+                        : activeDraft[item.field];
+                    return (
+                      <div key={item.field} className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <label
+                            htmlFor={item.id}
+                            className="text-xs font-medium text-slate-300"
+                          >
+                            {item.label}
+                          </label>
+                          <span className="text-[11px] text-slate-500 truncate max-w-[55%]">
+                            {item.hint}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <input
+                            id={item.id}
+                            type="text"
+                            value={value}
+                            placeholder={item.placeholder}
+                            onChange={(e) => {
+                              const nextVal = e.target.value;
+                              updateDraft((prev) => ({
+                                ...prev,
+                                [item.field]:
+                                  item.field === 'pubg_demos_dir'
+                                    ? nextVal.trim() === ''
+                                      ? null
+                                      : nextVal
+                                    : nextVal,
+                              }));
+                            }}
+                            className="flex-1 rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none font-mono"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleBrowseDir(item.field, item.dialogTitle)}
+                            aria-label={`浏览 ${item.label}`}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#14171F] px-3 py-2 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0"
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                            浏览
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3">
+                <h3 className="text-sm font-semibold text-white">缓存自动清理</h3>
+                <ToggleRow
+                  id="cfg-delete-cache-after-rough-cut"
+                  label="粗剪成功后自动删除缓存原片"
+                  description="仅在所有粗剪 MP4 片段与 events.json 校验写入成功后才删除原片，安全释放网吧硬盘空间"
+                  checked={activeDraft.delete_cache_after_rough_cut}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      delete_cache_after_rough_cut: checked,
+                    }))
+                  }
+                />
+                <ToggleRow
+                  id="cfg-delete-zero-event-cache"
+                  label="无事件对局自动删缓存"
+                  description="对局结束后未产生任何启用事件且无手动标记时，自动清理该局缓存视频"
+                  checked={activeDraft.delete_zero_event_cache}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      delete_zero_event_cache: checked,
+                    }))
+                  }
+                />
+              </section>
+            </>
+          )}
+
+          {/* Tab 2: 事件与粗剪 */}
+          {activeTab === 'events' && (
+            <>
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">事件检测与粗剪余量</h3>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    控制哪些对局事件会被自动粗剪，以及每个事件向前/向后保留的粗剪素材秒数
+                  </p>
+                </div>
+
+                <div className="divide-y divide-white/6 rounded-lg border border-white/8 bg-[#14171F]/70 overflow-hidden">
+                  {EVENT_ROWS.map((row) => {
+                    const win = activeDraft.event_windows[row.key];
+                    return (
+                      <div
+                        key={row.key}
+                        className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+                      >
+                        <label className="flex items-center gap-3 cursor-pointer min-w-[200px] flex-1">
+                          <input
+                            type="checkbox"
+                            checked={win.enabled}
+                            aria-label={`启用 ${row.label}`}
+                            onChange={(e) =>
+                              updateEventWindow(row.key, { enabled: e.target.checked })
+                            }
+                            className="h-4 w-4 rounded border-white/20 bg-[#0F1116] accent-[#F5A623]"
+                          />
+                          <span className={`h-2.5 w-2.5 rounded-full shrink-0 ${row.dotClass}`} />
+                          <div>
+                            <div className="text-sm font-medium text-slate-100">{row.label}</div>
+                            <div className="text-xs text-slate-400">{row.desc}</div>
+                          </div>
+                        </label>
+
+                        <div className="flex items-center gap-3 tabular-nums">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs text-slate-400">前</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={120}
+                              value={win.pre_sec}
+                              disabled={!win.enabled}
+                              aria-label={`${row.label} 前置秒数`}
+                              onChange={(e) =>
+                                updateEventWindow(row.key, {
+                                  pre_sec: clampInt(e.target.value, 0, 120, win.pre_sec),
+                                })
+                              }
+                              className="w-16 rounded-md border border-white/10 bg-[#0F1116] px-2 py-1 text-center text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none disabled:opacity-40"
+                            />
+                            <span className="text-xs text-slate-400">s</span>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs text-slate-400">后</span>
+                            <input
+                              type="number"
+                              min={0}
+                              max={120}
+                              value={win.post_sec}
+                              disabled={!win.enabled}
+                              aria-label={`${row.label} 后置秒数`}
+                              onChange={(e) =>
+                                updateEventWindow(row.key, {
+                                  post_sec: clampInt(e.target.value, 0, 120, win.post_sec),
+                                })
+                              }
+                              className="w-16 rounded-md border border-white/10 bg-[#0F1116] px-2 py-1 text-center text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none disabled:opacity-40"
+                            />
+                            <span className="text-xs text-slate-400">s</span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                <h3 className="text-sm font-semibold text-white">聚类合并与默认精剪保留</h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="rounded-lg border border-white/8 bg-[#14171F]/70 p-3.5 space-y-2">
+                    <label
+                      htmlFor="cfg-merge-gap"
+                      className="block text-sm font-medium text-slate-100"
+                    >
+                      相邻事件自动合并间隔
+                    </label>
+                    <p className="text-xs text-slate-400">
+                      两个事件原始时间差不超过该秒数时自动合并为同一片段（默认 25s）
+                    </p>
+                    <div className="flex items-center gap-2 pt-1 tabular-nums">
+                      <input
+                        id="cfg-merge-gap"
+                        type="number"
+                        min={0}
+                        max={180}
+                        value={activeDraft.merge_gap_sec}
+                        onChange={(e) =>
+                          updateDraft((prev) => ({
+                            ...prev,
+                            merge_gap_sec: clampInt(
+                              e.target.value,
+                              0,
+                              180,
+                              prev.merge_gap_sec,
+                            ),
+                          }))
+                        }
+                        className="w-24 rounded-md border border-white/10 bg-[#0F1116] px-2.5 py-1.5 text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                      />
+                      <span className="text-xs text-slate-400">秒</span>
+                    </div>
+                  </div>
+
+                  <div className="rounded-lg border border-white/8 bg-[#14171F]/70 p-3.5 space-y-2">
+                    <div className="text-sm font-medium text-slate-100">默认精剪保留</div>
+                    <p className="text-xs text-slate-400">
+                      粗剪完成后每段素材默认的精剪起止余量，可在时间轴随时拖动微调
+                    </p>
+                    <div className="flex items-center gap-4 pt-1 tabular-nums">
+                      <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                        <span>前</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={120}
+                          aria-label="默认精剪保留 前秒数"
+                          value={activeDraft.default_export_pre_sec}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              default_export_pre_sec: clampInt(
+                                e.target.value,
+                                0,
+                                120,
+                                prev.default_export_pre_sec,
+                              ),
+                            }))
+                          }
+                          className="w-20 rounded-md border border-white/10 bg-[#0F1116] px-2 py-1.5 text-center text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                        />
+                        <span className="text-slate-400">s</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 text-xs text-slate-300">
+                        <span>后</span>
+                        <input
+                          type="number"
+                          min={0}
+                          max={120}
+                          aria-label="默认精剪保留 后秒数"
+                          value={activeDraft.default_export_post_sec}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              default_export_post_sec: clampInt(
+                                e.target.value,
+                                0,
+                                120,
+                                prev.default_export_post_sec,
+                              ),
+                            }))
+                          }
+                          className="w-20 rounded-md border border-white/10 bg-[#0F1116] px-2 py-1.5 text-center text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                        />
+                        <span className="text-slate-400">s</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* Tab 3: 录制与热键 */}
+          {activeTab === 'recording' && (
+            <>
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                <h3 className="text-sm font-semibold text-white">OBS 录制与捕获设置</h3>
+
+                <ToggleRow
+                  id="cfg-auto-record"
+                  label="自动检测 PUBG 启停录屏"
+                  description="检测到 TslGame.exe 启动后自动开录，对局结束自动粗剪并衔接下一局"
+                  checked={activeDraft.auto_record_on_pubg}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({ ...prev, auto_record_on_pubg: checked }))
+                  }
+                />
+
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-slate-300">捕获模式</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {(
+                      [
+                        {
+                          value: 'game' as CaptureMode,
+                          title: '游戏捕获 (防切屏泄密)',
+                          desc: '仅锁定 TslGame.exe 渲染画面，Alt-Tab 切出不会录到桌面隐私',
+                        },
+                        {
+                          value: 'display' as CaptureMode,
+                          title: '显示器捕获 (黑屏兜底)',
+                          desc: '捕获主显示器全屏画面，遇到游戏捕获黑屏时切换此模式',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = activeDraft.capture_mode === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() =>
+                            updateDraft((prev) => ({ ...prev, capture_mode: opt.value }))
+                          }
+                          className={`text-left rounded-lg border p-3 transition-colors ${
+                            selected
+                              ? 'border-[#F5A623] bg-[#F5A623]/10'
+                              : 'border-white/8 bg-[#14171F]/70 hover:border-white/20'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`text-sm font-medium ${
+                                selected ? 'text-[#F5A623]' : 'text-slate-100'
+                              }`}
+                            >
+                              {opt.title}
+                            </span>
+                            {selected && <Check className="h-4 w-4 text-[#F5A623] shrink-0" />}
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-slate-300">录制分辨率</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {(
+                      [
+                        {
+                          value: 'native_cap_1080p' as RecordResolution,
+                          title: '1080p60 (推荐)',
+                          desc: '按主显示器比例最高 1080p60，占用极低且兼顾网吧硬盘空间',
+                        },
+                        {
+                          value: 'native' as RecordResolution,
+                          title: '原生最高 1440p60',
+                          desc: '按主显示器原生分辨率录制（封顶 2560×1440 60fps）',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = activeDraft.record_resolution === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() =>
+                            updateDraft((prev) => ({ ...prev, record_resolution: opt.value }))
+                          }
+                          className={`text-left rounded-lg border p-3 transition-colors ${
+                            selected
+                              ? 'border-[#F5A623] bg-[#F5A623]/10'
+                              : 'border-white/8 bg-[#14171F]/70 hover:border-white/20'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`text-sm font-medium ${
+                                selected ? 'text-[#F5A623]' : 'text-slate-100'
+                              }`}
+                            >
+                              {opt.title}
+                            </span>
+                            {selected && <Check className="h-4 w-4 text-[#F5A623] shrink-0" />}
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <ToggleRow
+                  id="cfg-record-mic"
+                  label="录制麦克风"
+                  description="将默认麦克风与系统桌面音频（含队友语音）混音至 Track 1，确保剪辑预览稳定出声"
+                  checked={activeDraft.record_mic}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({ ...prev, record_mic: checked }))
+                  }
+                />
+              </section>
+
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                <h3 className="text-sm font-semibold text-white flex items-center gap-2">
+                  <Keyboard className="h-4 w-4 text-[#F5A623]" />
+                  热键与保护参数
+                </h3>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="cfg-manual-hotkey"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      手动标记热键
+                    </label>
+                    <input
+                      id="cfg-manual-hotkey"
+                      type="text"
+                      value={activeDraft.manual_hotkey}
+                      placeholder="F8"
+                      onChange={(e) =>
+                        updateDraft((prev) => ({ ...prev, manual_hotkey: e.target.value }))
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm font-mono text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      默认 F8，可在训练场、街机或任意喜剧时刻手动打点
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="cfg-max-segment-min"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      单段最长缓存保护 (分钟)
+                    </label>
+                    <input
+                      id="cfg-max-segment-min"
+                      type="number"
+                      min={5}
+                      max={240}
+                      value={activeDraft.max_cache_segment_min}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          max_cache_segment_min: clampInt(
+                            e.target.value,
+                            5,
+                            240,
+                            prev.max_cache_segment_min,
+                          ),
+                        }))
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm tabular-nums text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                    />
+                    <p className="text-[11px] text-slate-500">
+                      默认 45 分钟，防止长时间挂大厅或未开回放撑爆磁盘
+                    </p>
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cfg-nickname-override"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    玩家昵称兜底（可选）
+                  </label>
+                  <input
+                    id="cfg-nickname-override"
+                    type="text"
+                    value={activeDraft.player_nickname_override ?? ''}
+                    placeholder="留空自动从 PUBG 回放读取本人昵称"
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        player_nickname_override:
+                          e.target.value.trim() === '' ? null : e.target.value,
+                      }))
+                    }
+                    className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none"
+                  />
+                  <p className="text-[11px] text-slate-500">
+                    仅当游戏版本更新导致回放中 RecordUserNickName 为空时用于兜底匹配
+                  </p>
+                </div>
+              </section>
+            </>
+          )}
+
+          {/* Tab 4: 自定义水印 */}
+          {activeTab === 'watermark' && (
+            <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-4 items-start">
+              {/* Left: Watermark Controls */}
+              <div className="space-y-4">
+                <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                  <ToggleRow
+                    id="cfg-watermark-enabled"
+                    label="启用水印"
+                    description="开启后将在预览播放器实时叠加，并在合成导出 MP4 时由 FFmpeg 烧录进视频"
+                    checked={wm.enabled}
+                    onChange={(checked) => updateWatermark({ enabled: checked })}
+                  />
+
+                  {/* Mode Switch */}
+                  <div className="space-y-2">
+                    <div className="text-xs font-medium text-slate-300">水印模式</div>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { value: 'text' as WatermarkMode, label: '文字水印', icon: Type },
+                          { value: 'image' as WatermarkMode, label: '图片水印', icon: ImageIcon },
+                        ] as const
+                      ).map((m) => {
+                        const Icon = m.icon;
+                        const active = wm.mode === m.value;
+                        return (
+                          <button
+                            key={m.value}
+                            type="button"
+                            aria-pressed={active}
+                            onClick={() => updateWatermark({ mode: m.value })}
+                            className={`flex items-center justify-center gap-2 rounded-lg border py-2 text-sm font-medium transition-colors ${
+                              active
+                                ? 'border-[#F5A623] bg-[#F5A623]/15 text-[#F5A623]'
+                                : 'border-white/10 bg-[#14171F] text-slate-300 hover:border-white/20'
+                            }`}
+                          >
+                            <Icon className="h-4 w-4" />
+                            <span>{m.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Mode-specific fields */}
+                  {wm.mode === 'text' ? (
+                    <div className="space-y-3 pt-1">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="wm-text-input"
+                          className="block text-xs font-medium text-slate-300"
+                        >
+                          水印文字
+                        </label>
+                        <input
+                          id="wm-text-input"
+                          type="text"
+                          value={wm.text}
+                          placeholder="例如：PUBGAutoRec / 下饭集锦"
+                          onChange={(e) => updateWatermark({ text: e.target.value })}
+                          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="wm-font-size"
+                            className="block text-xs font-medium text-slate-300"
+                          >
+                            字号
+                          </label>
+                          <input
+                            id="wm-font-size"
+                            type="number"
+                            min={10}
+                            max={120}
+                            value={wm.font_size}
+                            onChange={(e) =>
+                              updateWatermark({
+                                font_size: clampInt(e.target.value, 10, 120, wm.font_size),
+                              })
+                            }
+                            className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm tabular-nums text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                          />
+                        </div>
+
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="wm-color-hex"
+                            className="block text-xs font-medium text-slate-300"
+                          >
+                            文字颜色
+                          </label>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="color"
+                              aria-label="选择文字颜色"
+                              value={normalizeHexColor(wm.color)}
+                              onChange={(e) =>
+                                updateWatermark({ color: e.target.value.toUpperCase() })
+                              }
+                              className="h-9 w-10 shrink-0 cursor-pointer rounded-md border border-white/10 bg-[#0F1116] p-1"
+                            />
+                            <input
+                              id="wm-color-hex"
+                              type="text"
+                              value={wm.color}
+                              placeholder="#FFFFFF"
+                              onChange={(e) => updateWatermark({ color: e.target.value })}
+                              className="flex-1 min-w-0 rounded-lg border border-white/10 bg-[#0F1116] px-2.5 py-2 text-sm font-mono text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="wm-font-path"
+                          className="block text-xs font-medium text-slate-300"
+                        >
+                          自定义字体路径（可选）
+                        </label>
+                        <input
+                          id="wm-font-path"
+                          type="text"
+                          value={wm.font_path ?? ''}
+                          placeholder="留空自动使用系统微软雅黑 / 黑体"
+                          onChange={(e) =>
+                            updateWatermark({
+                              font_path: e.target.value.trim() === '' ? null : e.target.value,
+                            })
+                          }
+                          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none"
+                        />
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="space-y-3 pt-1">
+                      <div className="space-y-1">
+                        <label
+                          htmlFor="wm-image-path"
+                          className="block text-xs font-medium text-slate-300"
+                        >
+                          水印图片路径
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <input
+                            id="wm-image-path"
+                            type="text"
+                            value={wm.image_path ?? ''}
+                            placeholder="支持 PNG / WebP / JPG 透明角标"
+                            onChange={(e) => {
+                              setPickedLocalImage(null);
+                              updateWatermark({
+                                image_path:
+                                  e.target.value.trim() === '' ? null : e.target.value,
+                              });
+                            }}
+                            className="flex-1 rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            disabled={copyingImage}
+                            onClick={handlePickWatermarkImage}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-2 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0 disabled:opacity-50"
+                          >
+                            <ImageIcon className="h-3.5 w-3.5" />
+                            {copyingImage ? '复制中...' : '选择图片'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <label
+                        htmlFor="wm-copy-portable"
+                        className="flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none"
+                      >
+                        <input
+                          id="wm-copy-portable"
+                          type="checkbox"
+                          checked={copyToPortable}
+                          onChange={(e) => setCopyToPortable(e.target.checked)}
+                          className="h-3.5 w-3.5 rounded border-white/20 bg-[#0F1116] accent-[#F5A623]"
+                        />
+                        <span>复制到便携目录 ./assets/（推荐，换网吧机器不丢失）</span>
+                      </label>
+
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <label
+                            htmlFor="wm-scale-slider"
+                            className="text-xs font-medium text-slate-300"
+                          >
+                            宽度缩放 %
+                          </label>
+                          <span className="text-xs font-mono tabular-nums text-[#F5A623]">
+                            {wm.scale_percent}%
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-3">
+                          <input
+                            id="wm-scale-slider"
+                            type="range"
+                            min={5}
+                            max={40}
+                            step={1}
+                            value={wm.scale_percent}
+                            onChange={(e) =>
+                              updateWatermark({
+                                scale_percent: clampInt(e.target.value, 5, 40, wm.scale_percent),
+                              })
+                            }
+                            className="flex-1 accent-[#F5A623]"
+                          />
+                          <input
+                            type="number"
+                            min={5}
+                            max={40}
+                            aria-label="宽度缩放百分比数值"
+                            value={wm.scale_percent}
+                            onChange={(e) =>
+                              updateWatermark({
+                                scale_percent: clampInt(e.target.value, 5, 40, wm.scale_percent),
+                              })
+                            }
+                            className="w-16 rounded-md border border-white/10 bg-[#0F1116] px-2 py-1 text-center text-xs tabular-nums text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </section>
+
+                {/* Shared Position / Margins / Opacity */}
+                <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div className="space-y-2">
+                      <div className="text-xs font-medium text-slate-300">水印位置</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {WATERMARK_POSITIONS.map((pos) => {
+                          const selected = wm.position === pos.value;
+                          return (
+                            <button
+                              key={pos.value}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() => updateWatermark({ position: pos.value })}
+                              className={`rounded-lg border py-2 text-xs font-medium transition-colors ${
+                                selected
+                                  ? 'border-[#F5A623] bg-[#F5A623]/15 text-[#F5A623]'
+                                  : 'border-white/10 bg-[#14171F] text-slate-300 hover:border-white/20'
+                              }`}
+                            >
+                              {pos.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="space-y-2">
+                      <div className="text-xs font-medium text-slate-300">边缘间距 (px)</div>
+                      <div className="grid grid-cols-2 gap-2">
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="wm-margin-x"
+                            className="block text-[11px] text-slate-400"
+                          >
+                            横向边距
+                          </label>
+                          <input
+                            id="wm-margin-x"
+                            type="number"
+                            min={0}
+                            max={400}
+                            value={wm.margin_x}
+                            onChange={(e) =>
+                              updateWatermark({
+                                margin_x: clampInt(e.target.value, 0, 400, wm.margin_x),
+                              })
+                            }
+                            className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-2.5 py-1.5 text-sm tabular-nums text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <label
+                            htmlFor="wm-margin-y"
+                            className="block text-[11px] text-slate-400"
+                          >
+                            纵向边距
+                          </label>
+                          <input
+                            id="wm-margin-y"
+                            type="number"
+                            min={0}
+                            max={400}
+                            value={wm.margin_y}
+                            onChange={(e) =>
+                              updateWatermark({
+                                margin_y: clampInt(e.target.value, 0, 400, wm.margin_y),
+                              })
+                            }
+                            className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-2.5 py-1.5 text-sm tabular-nums text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between">
+                      <label
+                        htmlFor="wm-opacity-slider"
+                        className="text-xs font-medium text-slate-300"
+                      >
+                        透明度
+                      </label>
+                      <span className="text-xs font-mono tabular-nums text-[#F5A623]">
+                        {opacityPercent}%
+                      </span>
+                    </div>
+                    <input
+                      id="wm-opacity-slider"
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={1}
+                      value={opacityPercent}
+                      onChange={(e) => {
+                        const pct = clampInt(e.target.value, 0, 100, opacityPercent);
+                        updateWatermark({ opacity: Math.round(pct) / 100 });
+                      }}
+                      className="w-full accent-[#F5A623]"
+                    />
+                  </div>
+                </section>
+              </div>
+
+              {/* Right: Live Mini 16:9 Preview Card */}
+              <aside className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3 lg:sticky lg:top-0">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-white">16:9 实时预览</span>
+                  <span
+                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      wm.enabled
+                        ? 'bg-[#22C55E]/15 text-[#22C55E]'
+                        : 'bg-white/8 text-slate-400'
+                    }`}
+                  >
+                    {wm.enabled ? '已开启' : '未启用'}
+                  </span>
+                </div>
+
+                <div
+                  data-testid="watermark-preview"
+                  className="relative aspect-video w-full overflow-hidden rounded-lg border border-white/10 bg-gradient-to-br from-[#0B0E15] via-[#131823] to-[#090A0E]"
+                >
+                  {/* Subtle tactical HUD reference graphics */}
+                  <div className="pointer-events-none absolute inset-0 opacity-20">
+                    <div className="absolute top-2 inset-x-10 h-px bg-gradient-to-r from-transparent via-slate-400 to-transparent" />
+                    <div className="absolute bottom-2.5 right-2.5 h-10 w-10 rounded border border-slate-500/40 bg-slate-800/30" />
+                    <div className="absolute inset-0 flex items-center justify-center">
+                      <div className="h-4 w-4 rounded-full border border-slate-500/40" />
+                    </div>
+                  </div>
+
+                  {!wm.enabled ? (
+                    <div className="absolute inset-0 flex items-center justify-center bg-black/35">
+                      <span className="rounded-md bg-[#0F1116]/85 border border-white/10 px-2.5 py-1 text-[11px] text-slate-400">
+                        水印未启用
+                      </span>
+                    </div>
+                  ) : wm.mode === 'text' ? (
+                    <div
+                      className="pointer-events-none absolute max-w-[85%] truncate font-semibold select-none"
+                      style={{
+                        ...previewPositionStyle,
+                        color: wm.color || '#FFFFFF',
+                        opacity: wm.opacity,
+                        fontSize: `${Math.max(10, Math.round(wm.font_size * 0.45))}px`,
+                        textShadow: '0 1px 2px rgba(0, 0, 0, 0.75)',
+                      }}
+                    >
+                      {wm.text || 'PUBGAutoRec'}
+                    </div>
+                  ) : previewImageUrl ? (
+                    <img
+                      src={previewImageUrl}
+                      alt="水印预览"
+                      className="pointer-events-none absolute object-contain select-none"
+                      style={{
+                        ...previewPositionStyle,
+                        width: `${wm.scale_percent}%`,
+                        opacity: wm.opacity,
+                      }}
+                    />
+                  ) : (
+                    <div
+                      className="pointer-events-none absolute rounded border border-dashed border-[#F5A623]/60 bg-[#F5A623]/10 px-2 py-1 text-center text-[10px] text-[#F5A623]"
+                      style={{
+                        ...previewPositionStyle,
+                        width: `${Math.max(22, wm.scale_percent)}%`,
+                        opacity: Math.max(0.35, wm.opacity),
+                      }}
+                    >
+                      图片水印
+                    </div>
+                  )}
+                </div>
+
+                <div className="text-[11px] text-slate-400 leading-relaxed space-y-1">
+                  <div>
+                    位置：
+                    <span className="text-slate-200">
+                      {WATERMARK_POSITIONS.find((p) => p.value === wm.position)?.label ?? '右下'}
+                    </span>
+                    {' · '}边距：
+                    <span className="font-mono tabular-nums text-slate-200">
+                      {wm.margin_x}×{wm.margin_y}px
+                    </span>
+                  </div>
+                  <div>
+                    不透明度：
+                    <span className="font-mono tabular-nums text-slate-200">{opacityPercent}%</span>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-white/8 bg-[#10131A]">
+          <div className="flex items-center gap-3 min-w-0">
+            <span className="rounded-md border border-white/8 bg-[#181B23] px-2.5 py-1 text-xs font-mono text-slate-400">
+              PUBGAutoRec {displayVersion} ({semver})
+            </span>
+            {errorMsg && (
+              <span
+                role="alert"
+                className="inline-flex items-center gap-1.5 text-xs text-red-400 truncate"
+              >
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{errorMsg}</span>
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2.5 ml-auto">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={saving}
+              className="rounded-lg border border-white/10 bg-[#181B23] px-4 py-2 text-sm font-medium text-slate-300 hover:text-white hover:border-white/20 transition-colors disabled:opacity-50"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] hover:bg-[#f6b13c] px-4 py-2 text-sm font-semibold text-[#0F1116] shadow-sm transition-colors disabled:opacity-50"
+            >
+              <Save className="h-4 w-4" />
+              <span>{saving ? '保存中...' : '保存设置'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default SettingsModal;
