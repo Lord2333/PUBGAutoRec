@@ -1,15 +1,32 @@
 <#
 .SYNOPSIS
-    Assembles the portable Windows x64 ZIP distribution for PUBGAutoRec.
+    Assembles portable Windows x64 ZIP distributions and SHA256SUMS.txt for PUBGAutoRec.
 
 .DESCRIPTION
-    Bundles the compiled PUBGAutoRec release executable, a slimmed portable
-    OBS Studio 30.2.3 runtime with pre-seeded PUBGAutoRec templates, and a
-    single-file Gyan FFmpeg binary into PUBGAutoRec-<Version>-win-x64-portable.zip.
+    Builds one or all of the following portable Windows x64 release archives:
+    - full: PUBGAutoRec-<Version>-win-x64-portable-full.zip
+            (PUBGAutoRec.exe + bin/ffmpeg.exe + slimmed OBS 30.2.3 + empty cache/clips/exports)
+    - lite: PUBGAutoRec-<Version>-win-x64-portable-lite.zip
+            (PUBGAutoRec.exe + bin/ffmpeg.exe + empty cache/clips/exports, without obs-portable/)
+    - obs:  PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
+            (top-level obs-portable/ directory matching full layout when extracted alongside lite)
+    - SHA256SUMS.txt (lowercase SHA-256 checksums, LF line endings, UTF-8 without BOM)
+
+.EXAMPLE
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.1 -Variant all
+
+.EXAMPLE
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.1 -Variant lite -OutputDir .\release
+
+.EXAMPLE
+    pwsh -File scripts/package-portable.ps1 -Variant obs
 #>
 
 param(
     [string]$Version = "alpha0.1",
+    [ValidateSet("all", "full", "lite", "obs")]
+    [string]$Variant = "all",
+    [string]$OutputDir = "",
     [string]$OutputZip = "",
     [string]$ExePath = ""
 )
@@ -18,21 +35,42 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+
 $ObsVersion = "30.2.3"
 $ObsUrl = "https://github.com/obsproject/obs-studio/releases/download/$ObsVersion/OBS-Studio-$ObsVersion-Windows.zip"
 $FfmpegUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-$MaxZipSizeMB = 180
+$MaxFullZipSizeMB = 180
+$MaxLiteZipSizeMB = 95
+$MaxObsZipSizeMB = 130
 
-$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$DistDir = Join-Path $RepoRoot "dist-portable"
-$ObsDir = Join-Path $DistDir "obs-portable"
-$TemplatesDir = Join-Path $RepoRoot "obs-templates"
-$BinDir = Join-Path $DistDir "bin"
+$BuildFull = ($Variant -eq "all" -or $Variant -eq "full")
+$BuildLite = ($Variant -eq "all" -or $Variant -eq "lite")
+$BuildObs = ($Variant -eq "all" -or $Variant -eq "obs")
 
-if ([string]::IsNullOrWhiteSpace($OutputZip)) {
-    $OutputZip = Join-Path $RepoRoot "PUBGAutoRec-$Version-win-x64-portable.zip"
-} elseif (-not [System.IO.Path]::IsPathRooted($OutputZip)) {
-    $OutputZip = Join-Path (Get-Location).Path $OutputZip
+$NeedApp = ($BuildFull -or $BuildLite)
+$NeedFfmpeg = ($BuildFull -or $BuildLite)
+$NeedObs = ($BuildFull -or $BuildObs)
+
+if ($NeedApp -and [string]::IsNullOrWhiteSpace($Version)) {
+    throw "-Version cannot be empty when packaging 'all', 'full', or 'lite'."
+}
+
+if (-not [string]::IsNullOrWhiteSpace($OutputZip) -and $Variant -eq "all") {
+    throw "-OutputZip can only be used with a single variant ('full', 'lite', or 'obs'). Use -OutputDir with -Variant all."
+}
+
+function Resolve-AbsolutePath {
+    param(
+        [Parameter(Mandatory = $true)][string]$PathValue,
+        [Parameter(Mandatory = $true)][string]$BaseDir
+    )
+
+    if ([System.IO.Path]::IsPathRooted($PathValue)) {
+        return [System.IO.Path]::GetFullPath($PathValue)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path $BaseDir $PathValue))
 }
 
 function Invoke-CachedDownload {
@@ -103,210 +141,490 @@ function Remove-MatchingPaths {
     }
 }
 
-# 1. Locate compiled PUBGAutoRec release executable
-if ([string]::IsNullOrWhiteSpace($ExePath)) {
-    $candidates = @(
-        (Join-Path $RepoRoot "target\release\pubgautorec.exe"),
-        (Join-Path $RepoRoot "src-tauri\target\release\pubgautorec.exe"),
-        (Join-Path $RepoRoot "target\release\PUBGAutoRec.exe"),
-        (Join-Path $RepoRoot "src-tauri\target\release\PUBGAutoRec.exe")
+function Find-ReleaseExecutable {
+    param(
+        [string]$RequestedPath,
+        [Parameter(Mandatory = $true)][string]$RepoRootPath,
+        [Parameter(Mandatory = $true)][string]$BaseDir
     )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) {
-            $ExePath = $candidate
-            break
+
+    $resolved = $RequestedPath
+    if ([string]::IsNullOrWhiteSpace($resolved)) {
+        $candidates = @(
+            (Join-Path $RepoRootPath "target\release\pubgautorec.exe"),
+            (Join-Path $RepoRootPath "src-tauri\target\release\pubgautorec.exe"),
+            (Join-Path $RepoRootPath "target\release\PUBGAutoRec.exe"),
+            (Join-Path $RepoRootPath "src-tauri\target\release\PUBGAutoRec.exe")
+        )
+        foreach ($candidate in $candidates) {
+            if (Test-Path -LiteralPath $candidate) {
+                $resolved = $candidate
+                break
+            }
+        }
+    } else {
+        $resolved = Resolve-AbsolutePath -PathValue $resolved -BaseDir $BaseDir
+    }
+
+    if ([string]::IsNullOrWhiteSpace($resolved) -or -not (Test-Path -LiteralPath $resolved)) {
+        throw "Could not find compiled PUBGAutoRec release executable. Checked target/release/pubgautorec.exe and src-tauri/target/release/pubgautorec.exe. Build first with: pnpm exec tauri build --no-bundle"
+    }
+
+    return $resolved
+}
+
+function Initialize-AppStageDirectory {
+    param(
+        [Parameter(Mandatory = $true)][string]$StageDir,
+        [Parameter(Mandatory = $true)][string]$SourceExePath
+    )
+
+    if (Test-Path -LiteralPath $StageDir) {
+        Remove-Item -LiteralPath $StageDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "bin") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "cache") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "clips") -Force | Out-Null
+    New-Item -ItemType Directory -Path (Join-Path $StageDir "exports") -Force | Out-Null
+
+    Copy-Item -LiteralPath $SourceExePath -Destination (Join-Path $StageDir "PUBGAutoRec.exe") -Force
+}
+
+function Install-SlimObs {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetObsDir,
+        [Parameter(Mandatory = $true)][string]$DownloadTempDir,
+        [Parameter(Mandatory = $true)][string]$TemplatesSourceDir,
+        [Parameter(Mandatory = $true)][string]$ObsVer,
+        [Parameter(Mandatory = $true)][string]$ObsDownloadUrl
+    )
+
+    if (Test-Path -LiteralPath $TargetObsDir) {
+        Remove-Item -LiteralPath $TargetObsDir -Recurse -Force
+    }
+    New-Item -ItemType Directory -Path $TargetObsDir -Force | Out-Null
+
+    $obsZipCache = Join-Path $DownloadTempDir "OBS-Studio-$ObsVer-Windows.zip"
+    Invoke-CachedDownload -Url $ObsDownloadUrl -Destination $obsZipCache -MinBytes 50MB
+
+    Write-Host "[obs] Extracting OBS Studio $ObsVer into $TargetObsDir..."
+    Expand-Archive -LiteralPath $obsZipCache -DestinationPath $TargetObsDir -Force
+
+    # Handle archive with an unexpected single top-level wrapper folder
+    $obsExeCheck = Join-Path $TargetObsDir "bin\64bit\obs64.exe"
+    if (-not (Test-Path -LiteralPath $obsExeCheck)) {
+        $subDirs = @(Get-ChildItem -LiteralPath $TargetObsDir -Directory)
+        if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName "bin\64bit\obs64.exe"))) {
+            $nestedRoot = $subDirs[0].FullName
+            foreach ($entry in @(Get-ChildItem -LiteralPath $nestedRoot -Force)) {
+                Move-Item -LiteralPath $entry.FullName -Destination $TargetObsDir -Force
+            }
+            Remove-Item -LiteralPath $nestedRoot -Recurse -Force
         }
     }
-}
 
-if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path -LiteralPath $ExePath)) {
-    throw "Could not find compiled PUBGAutoRec release executable. Checked target/release/pubgautorec.exe and src-tauri/target/release/pubgautorec.exe. Build first with: pnpm exec tauri build --no-bundle"
-}
+    # Strip heavy unused OBS components (CEF browser, virtualcam, dshow, vst, text, unused locales)
+    # Note: obs-transitions.dll MUST be retained because OBS 30.2.3 renders the active scene through
+    # output channel 0's transition (Cut/Fade); removing it causes a permanent black screen / no audio.
+    Write-Host "[obs] Stripping heavy unneeded plugins, CEF browser runtime, and extra locales..."
+    $obsPlugins64 = Join-Path $TargetObsDir "obs-plugins\64bit"
+    $obsDataPlugins = Join-Path $TargetObsDir "data\obs-plugins"
 
-Write-Host "[packager] Version:    $Version"
-Write-Host "[packager] Executable: $ExePath"
-Write-Host "[packager] Output ZIP: $OutputZip"
+    Remove-MatchingPaths -BaseDir $obsPlugins64 -Patterns @(
+        "obs-browser*",
+        "libcef.dll",
+        "chrome_elf.dll",
+        "icudtl.dat",
+        "v8_context_snapshot.bin",
+        "snapshot_blob.bin",
+        "cef*.pak",
+        "chrome_*.pak",
+        "resources.pak",
+        "vk_swiftshader*",
+        "locales",
+        "obs-virtualcam*",
+        "win-dshow*",
+        "obs-vst*",
+        "obs-text*",
+        "text-freetype2*",
+        "decklink*",
+        "aja*",
+        "vlc-video*",
+        "frontend-tools*"
+    )
 
-# 2. Prepare clean staging directory
-if (Test-Path -LiteralPath $DistDir) {
-    Remove-Item -LiteralPath $DistDir -Recurse -Force
-}
-New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
-New-Item -ItemType Directory -Path $ObsDir -Force | Out-Null
-New-Item -ItemType Directory -Path $BinDir -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $DistDir "cache") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $DistDir "clips") -Force | Out-Null
-New-Item -ItemType Directory -Path (Join-Path $DistDir "exports") -Force | Out-Null
+    Remove-MatchingPaths -BaseDir $obsDataPlugins -Patterns @(
+        "obs-browser*",
+        "obs-virtualcam*",
+        "win-dshow*",
+        "obs-vst*",
+        "obs-text*",
+        "text-freetype2*",
+        "decklink*",
+        "aja*",
+        "vlc-video*",
+        "frontend-tools*"
+    )
 
-Copy-Item -LiteralPath $ExePath -Destination (Join-Path $DistDir "PUBGAutoRec.exe") -Force
-
-# 3. Download and extract official OBS Studio 30.2.3 Windows ZIP
-$tempDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
-$obsZipCache = Join-Path $tempDir "OBS-Studio-$ObsVersion-Windows.zip"
-Invoke-CachedDownload -Url $ObsUrl -Destination $obsZipCache -MinBytes 50MB
-
-Write-Host "[obs] Extracting OBS Studio $ObsVersion into $ObsDir..."
-Expand-Archive -LiteralPath $obsZipCache -DestinationPath $ObsDir -Force
-
-# Handle archive with an unexpected single top-level wrapper folder
-$obsExeCheck = Join-Path $ObsDir "bin\64bit\obs64.exe"
-if (-not (Test-Path -LiteralPath $obsExeCheck)) {
-    $subDirs = @(Get-ChildItem -LiteralPath $ObsDir -Directory)
-    if ($subDirs.Count -eq 1 -and (Test-Path -LiteralPath (Join-Path $subDirs[0].FullName "bin\64bit\obs64.exe"))) {
-        $nestedRoot = $subDirs[0].FullName
-        foreach ($entry in @(Get-ChildItem -LiteralPath $nestedRoot -Force)) {
-            Move-Item -LiteralPath $entry.FullName -Destination $ObsDir -Force
+    # Defensive sweep for heavy CEF binaries anywhere under obs-portable
+    $cefFiles = @("libcef.dll", "chrome_elf.dll", "icudtl.dat", "v8_context_snapshot.bin")
+    foreach ($cefName in $cefFiles) {
+        $found = @(Get-ChildItem -LiteralPath $TargetObsDir -Filter $cefName -File -Recurse -ErrorAction SilentlyContinue)
+        foreach ($f in $found) {
+            Remove-Item -LiteralPath $f.FullName -Force
         }
-        Remove-Item -LiteralPath $nestedRoot -Recurse -Force
     }
-}
 
-# 4. Strip heavy unused OBS components (CEF browser, virtualcam, dshow, vst, text, unused locales)
-# Note: obs-transitions.dll MUST be retained because OBS 30.2.3 renders the active scene through
-# output channel 0's transition (Cut/Fade); removing it causes a permanent black screen / no audio.
-Write-Host "[obs] Stripping heavy unneeded plugins, CEF browser runtime, and extra locales..."
-$obsPlugins64 = Join-Path $ObsDir "obs-plugins\64bit"
-$obsDataPlugins = Join-Path $ObsDir "data\obs-plugins"
-
-Remove-MatchingPaths -BaseDir $obsPlugins64 -Patterns @(
-    "obs-browser*",
-    "libcef.dll",
-    "chrome_elf.dll",
-    "icudtl.dat",
-    "v8_context_snapshot.bin",
-    "snapshot_blob.bin",
-    "cef*.pak",
-    "chrome_*.pak",
-    "resources.pak",
-    "vk_swiftshader*",
-    "locales",
-    "obs-virtualcam*",
-    "win-dshow*",
-    "obs-vst*",
-    "obs-text*",
-    "text-freetype2*",
-    "decklink*",
-    "aja*",
-    "vlc-video*",
-    "frontend-tools*"
-)
-
-Remove-MatchingPaths -BaseDir $obsDataPlugins -Patterns @(
-    "obs-browser*",
-    "obs-virtualcam*",
-    "win-dshow*",
-    "obs-vst*",
-    "obs-text*",
-    "text-freetype2*",
-    "decklink*",
-    "aja*",
-    "vlc-video*",
-    "frontend-tools*"
-)
-
-# Defensive sweep for heavy CEF binaries anywhere under obs-portable
-$cefFiles = @("libcef.dll", "chrome_elf.dll", "icudtl.dat", "v8_context_snapshot.bin")
-foreach ($cefName in $cefFiles) {
-    $found = @(Get-ChildItem -LiteralPath $ObsDir -Filter $cefName -File -Recurse -ErrorAction SilentlyContinue)
-    foreach ($f in $found) {
-        Remove-Item -LiteralPath $f.FullName -Force
-    }
-}
-
-# Keep only en-US.ini and zh-CN.ini locales across OBS data directories
-$keepLocales = @("en-US.ini", "zh-CN.ini")
-$obsDataDir = Join-Path $ObsDir "data"
-if (Test-Path -LiteralPath $obsDataDir) {
-    $localeDirs = @(Get-ChildItem -LiteralPath $obsDataDir -Directory -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq "locale" })
-    foreach ($locDir in $localeDirs) {
-        $iniFiles = @(Get-ChildItem -LiteralPath $locDir.FullName -Filter "*.ini" -File -ErrorAction SilentlyContinue)
-        foreach ($ini in $iniFiles) {
-            if ($keepLocales -notcontains $ini.Name) {
-                Remove-Item -LiteralPath $ini.FullName -Force
+    # Keep only en-US.ini and zh-CN.ini locales across OBS data directories
+    $keepLocales = @("en-US.ini", "zh-CN.ini")
+    $obsDataDir = Join-Path $TargetObsDir "data"
+    if (Test-Path -LiteralPath $obsDataDir) {
+        $localeDirs = @(Get-ChildItem -LiteralPath $obsDataDir -Directory -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Name -ieq "locale" })
+        foreach ($locDir in $localeDirs) {
+            $iniFiles = @(Get-ChildItem -LiteralPath $locDir.FullName -Filter "*.ini" -File -ErrorAction SilentlyContinue)
+            foreach ($ini in $iniFiles) {
+                if ($keepLocales -notcontains $ini.Name) {
+                    Remove-Item -LiteralPath $ini.FullName -Force
+                }
             }
         }
     }
+
+    # Verify critical OBS binaries & plugins remain intact
+    $requiredObsFiles = @(
+        "bin\64bit\obs64.exe",
+        "obs-plugins\64bit\obs-transitions.dll",
+        "obs-plugins\64bit\obs-websocket.dll",
+        "obs-plugins\64bit\win-capture.dll",
+        "obs-plugins\64bit\win-wasapi.dll",
+        "obs-plugins\64bit\obs-ffmpeg.dll",
+        "obs-plugins\64bit\obs-x264.dll"
+    )
+    foreach ($relPath in $requiredObsFiles) {
+        $full = Join-Path $TargetObsDir $relPath
+        if (-not (Test-Path -LiteralPath $full)) {
+            throw "Required OBS component missing after extraction/stripping: $full"
+        }
+    }
+
+    # Copy OBS portable templates into obs-portable/config/obs-studio/
+    Write-Host "[obs] Applying portable configuration templates..."
+    $templateMap = @(
+        @{ Src = "portable_mode.txt";         Dst = "portable_mode.txt" },
+        @{ Src = "global.ini";                Dst = "config\obs-studio\global.ini" },
+        @{ Src = "scene-template.json";       Dst = "config\obs-studio\basic\scenes\PUBGAutoRec.json" },
+        @{ Src = "obs-websocket-config.json"; Dst = "config\obs-studio\plugin_config\obs-websocket\config.json" }
+    )
+
+    New-Item -ItemType Directory -Path (Join-Path $TargetObsDir "config\obs-studio\basic\profiles\PUBGAutoRec") -Force | Out-Null
+
+    foreach ($entry in $templateMap) {
+        $srcPath = Join-Path $TemplatesSourceDir $entry.Src
+        $dstPath = Join-Path $TargetObsDir $entry.Dst
+        if (-not (Test-Path -LiteralPath $srcPath)) {
+            throw "Missing OBS template file: $srcPath"
+        }
+        $dstParent = Split-Path -Parent $dstPath
+        if (-not (Test-Path -LiteralPath $dstParent)) {
+            New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+        }
+        Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force
+    }
 }
 
-# Verify critical OBS binaries & plugins remain intact
-$requiredObsFiles = @(
-    "bin\64bit\obs64.exe",
-    "obs-plugins\64bit\obs-transitions.dll",
-    "obs-plugins\64bit\obs-websocket.dll",
-    "obs-plugins\64bit\win-capture.dll",
-    "obs-plugins\64bit\win-wasapi.dll",
-    "obs-plugins\64bit\obs-ffmpeg.dll",
-    "obs-plugins\64bit\obs-x264.dll"
+function Extract-SingleFfmpeg {
+    param(
+        [Parameter(Mandatory = $true)][string]$DestFfmpegPath,
+        [Parameter(Mandatory = $true)][string]$DownloadTempDir,
+        [Parameter(Mandatory = $true)][string]$FfmpegDownloadUrl
+    )
+
+    $ffmpegZipCache = Join-Path $DownloadTempDir "ffmpeg-release-essentials.zip"
+    Invoke-CachedDownload -Url $FfmpegDownloadUrl -Destination $ffmpegZipCache -MinBytes 20MB
+
+    $destParent = Split-Path -Parent $DestFfmpegPath
+    if (-not [string]::IsNullOrWhiteSpace($destParent) -and -not (Test-Path -LiteralPath $destParent)) {
+        New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+    }
+
+    Write-Host "[ffmpeg] Extracting only bin/ffmpeg.exe..."
+    $zipArchive = [System.IO.Compression.ZipFile]::OpenRead($ffmpegZipCache)
+    try {
+        $ffmpegEntry = $zipArchive.Entries | Where-Object { $_.FullName -match '(^|/)bin/ffmpeg\.exe$' } | Select-Object -First 1
+        if ($null -eq $ffmpegEntry) {
+            throw "Could not locate bin/ffmpeg.exe inside $ffmpegZipCache"
+        }
+        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($ffmpegEntry, $DestFfmpegPath, $true)
+    } finally {
+        $zipArchive.Dispose()
+    }
+
+    if (-not (Test-Path -LiteralPath $DestFfmpegPath) -or (Get-Item -LiteralPath $DestFfmpegPath).Length -lt 10MB) {
+        throw "Extracted ffmpeg.exe is missing or unexpectedly small: $DestFfmpegPath"
+    }
+}
+
+function New-PortableZip {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourceDir,
+        [Parameter(Mandatory = $true)][string]$ZipPath,
+        [Parameter(Mandatory = $true)][bool]$IncludeBaseDir,
+        [Parameter(Mandatory = $true)][int]$MaxSizeMB,
+        [Parameter(Mandatory = $true)][string]$Label,
+        [Parameter(Mandatory = $true)][string[]]$RequiredEntries,
+        [string]$RequiredPrefix = "",
+        [string[]]$ForbiddenPrefixes = @()
+    )
+
+    $resolvedSource = (Resolve-Path -LiteralPath $SourceDir).Path.TrimEnd('\', '/')
+    $resolvedZip = [System.IO.Path]::GetFullPath($ZipPath)
+
+    if ($resolvedZip.StartsWith($resolvedSource + [System.IO.Path]::DirectorySeparatorChar, [System.StringComparison]::OrdinalIgnoreCase)) {
+        throw "[$Label] Destination ZIP cannot be placed inside its own staging directory: $resolvedZip"
+    }
+
+    $outputParent = Split-Path -Parent $resolvedZip
+    if (-not [string]::IsNullOrWhiteSpace($outputParent) -and -not (Test-Path -LiteralPath $outputParent)) {
+        New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $resolvedZip) {
+        Remove-Item -LiteralPath $resolvedZip -Force
+    }
+
+    Write-Host "[zip] [$Label] Compressing $resolvedSource (includeBaseDir=$IncludeBaseDir) -> $resolvedZip..."
+    [System.IO.Compression.ZipFile]::CreateFromDirectory(
+        $resolvedSource,
+        $resolvedZip,
+        [System.IO.Compression.CompressionLevel]::Optimal,
+        $IncludeBaseDir
+    )
+
+    # Verify archive structure (preserves empty dirs and expected top-level layout)
+    $verifyArchive = [System.IO.Compression.ZipFile]::OpenRead($resolvedZip)
+    try {
+        $entrySet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($entry in $verifyArchive.Entries) {
+            $normalized = $entry.FullName -replace '\\', '/'
+            [void]$entrySet.Add($normalized)
+            if (-not [string]::IsNullOrEmpty($RequiredPrefix) -and -not $normalized.StartsWith($RequiredPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "[$Label] Unexpected ZIP entry outside '$RequiredPrefix': $normalized"
+            }
+            foreach ($forbidden in $ForbiddenPrefixes) {
+                if ($normalized.StartsWith($forbidden, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "[$Label] Forbidden ZIP entry found ('$forbidden'): $normalized"
+                }
+            }
+        }
+        foreach ($requiredEntry in $RequiredEntries) {
+            if (-not $entrySet.Contains($requiredEntry)) {
+                throw "[$Label] Required entry missing from ZIP archive: $requiredEntry"
+            }
+        }
+    } finally {
+        $verifyArchive.Dispose()
+    }
+
+    $zipSizeBytes = (Get-Item -LiteralPath $resolvedZip).Length
+    $zipSizeMB = [math]::Round($zipSizeBytes / 1MB, 2)
+    $maxSizeBytes = [long]$MaxSizeMB * 1MB
+    Write-Host "[done] [$Label] Package created: $resolvedZip ($zipSizeMB MB)"
+
+    if ($zipSizeBytes -ge $maxSizeBytes) {
+        throw "[$Label] Package size sanity check failed: $zipSizeMB MB ($zipSizeBytes bytes) >= $MaxSizeMB MB limit. Verify OBS browser/CEF stripping and bundle contents."
+    }
+}
+
+function Write-Sha256Sums {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$ZipPaths,
+        [Parameter(Mandatory = $true)][string]$ChecksumPath
+    )
+
+    $checksumLines = [System.Collections.Generic.List[string]]::new()
+    foreach ($zipPath in $ZipPaths) {
+        $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $fileName = [System.IO.Path]::GetFileName($zipPath)
+        $checksumLines.Add("$hash  $fileName")
+    }
+
+    $checksumParent = Split-Path -Parent $ChecksumPath
+    if (-not [string]::IsNullOrWhiteSpace($checksumParent) -and -not (Test-Path -LiteralPath $checksumParent)) {
+        New-Item -ItemType Directory -Path $checksumParent -Force | Out-Null
+    }
+
+    $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+    $content = ($checksumLines.ToArray() -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($ChecksumPath, $content, $utf8NoBom)
+    Write-Host "[done] Checksums written: $ChecksumPath ($($checksumLines.Count) entries)"
+}
+
+# 1. Resolve workspace, staging, and output paths
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$StageRoot = Join-Path $RepoRoot "dist-portable"
+$DistFullDir = Join-Path $StageRoot "dist-portable-full"
+$DistLiteDir = Join-Path $StageRoot "dist-portable-lite"
+$DistObsStageDir = Join-Path $StageRoot "dist-portable-obs"
+$TemplatesDir = Join-Path $RepoRoot "obs-templates"
+$TempDir = if (-not [string]::IsNullOrWhiteSpace($env:TEMP)) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$CurrentDir = (Get-Location).Path
+
+$ResolvedOutputZip = ""
+if (-not [string]::IsNullOrWhiteSpace($OutputZip)) {
+    $ResolvedOutputZip = Resolve-AbsolutePath -PathValue $OutputZip -BaseDir $CurrentDir
+}
+
+if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    if (-not [string]::IsNullOrWhiteSpace($ResolvedOutputZip)) {
+        $zipParent = Split-Path -Parent $ResolvedOutputZip
+        $OutputDir = if (-not [string]::IsNullOrWhiteSpace($zipParent)) { $zipParent } else { $RepoRoot }
+    } else {
+        $OutputDir = $RepoRoot
+    }
+} else {
+    $OutputDir = Resolve-AbsolutePath -PathValue $OutputDir -BaseDir $CurrentDir
+}
+
+if (-not (Test-Path -LiteralPath $OutputDir)) {
+    New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
+}
+
+$FullZipPath = if ($BuildFull -and -not [string]::IsNullOrWhiteSpace($ResolvedOutputZip)) {
+    $ResolvedOutputZip
+} else {
+    Join-Path $OutputDir "PUBGAutoRec-$Version-win-x64-portable-full.zip"
+}
+
+$LiteZipPath = if ($BuildLite -and -not [string]::IsNullOrWhiteSpace($ResolvedOutputZip)) {
+    $ResolvedOutputZip
+} else {
+    Join-Path $OutputDir "PUBGAutoRec-$Version-win-x64-portable-lite.zip"
+}
+
+$ObsZipPath = if ($BuildObs -and -not [string]::IsNullOrWhiteSpace($ResolvedOutputZip)) {
+    $ResolvedOutputZip
+} else {
+    Join-Path $OutputDir "PUBGAutoRec-obs-$ObsVersion-slim-win-x64.zip"
+}
+
+# 2. Locate compiled PUBGAutoRec release executable (only when building full/lite)
+$ResolvedExePath = ""
+if ($NeedApp) {
+    $ResolvedExePath = Find-ReleaseExecutable -RequestedPath $ExePath -RepoRootPath $RepoRoot -BaseDir $CurrentDir
+}
+
+Write-Host "[packager] Variant:    $Variant"
+Write-Host "[packager] Version:    $Version"
+Write-Host "[packager] Output Dir: $OutputDir"
+if ($NeedApp) {
+    Write-Host "[packager] Executable: $ResolvedExePath"
+}
+
+# 3. Prepare clean staging directories
+if ($Variant -eq "all" -and (Test-Path -LiteralPath $StageRoot)) {
+    Remove-Item -LiteralPath $StageRoot -Recurse -Force
+}
+
+if ($BuildFull) {
+    Initialize-AppStageDirectory -StageDir $DistFullDir -SourceExePath $ResolvedExePath
+}
+if ($BuildLite) {
+    Initialize-AppStageDirectory -StageDir $DistLiteDir -SourceExePath $ResolvedExePath
+}
+
+# 4. Extract Gyan FFmpeg bin/ffmpeg.exe ONCE (only when building full/lite)
+if ($NeedFfmpeg) {
+    if ($BuildFull) {
+        $fullFfmpeg = Join-Path $DistFullDir "bin\ffmpeg.exe"
+        Extract-SingleFfmpeg -DestFfmpegPath $fullFfmpeg -DownloadTempDir $TempDir -FfmpegDownloadUrl $FfmpegUrl
+        if ($BuildLite) {
+            Copy-Item -LiteralPath $fullFfmpeg -Destination (Join-Path $DistLiteDir "bin\ffmpeg.exe") -Force
+        }
+    } elseif ($BuildLite) {
+        $liteFfmpeg = Join-Path $DistLiteDir "bin\ffmpeg.exe"
+        Extract-SingleFfmpeg -DestFfmpegPath $liteFfmpeg -DownloadTempDir $TempDir -FfmpegDownloadUrl $FfmpegUrl
+    }
+}
+
+# 5. Prepare slimmed OBS 30.2.3 portable runtime ONCE (only when building full/obs)
+$ObsDir = ""
+if ($NeedObs) {
+    if ($BuildFull) {
+        $ObsDir = Join-Path $DistFullDir "obs-portable"
+    } else {
+        if (Test-Path -LiteralPath $DistObsStageDir) {
+            Remove-Item -LiteralPath $DistObsStageDir -Recurse -Force
+        }
+        $ObsDir = Join-Path $DistObsStageDir "obs-portable"
+    }
+
+    Install-SlimObs `
+        -TargetObsDir $ObsDir `
+        -DownloadTempDir $TempDir `
+        -TemplatesSourceDir $TemplatesDir `
+        -ObsVer $ObsVersion `
+        -ObsDownloadUrl $ObsUrl
+}
+
+# 6. Build requested ZIP packages and enforce structure + size sanity guards
+$obsRequiredEntries = @(
+    "obs-portable/portable_mode.txt",
+    "obs-portable/bin/64bit/obs64.exe",
+    "obs-portable/obs-plugins/64bit/obs-transitions.dll",
+    "obs-portable/obs-plugins/64bit/obs-websocket.dll",
+    "obs-portable/config/obs-studio/global.ini",
+    "obs-portable/config/obs-studio/basic/scenes/PUBGAutoRec.json",
+    "obs-portable/config/obs-studio/plugin_config/obs-websocket/config.json",
+    "obs-portable/config/obs-studio/basic/profiles/PUBGAutoRec/"
 )
-foreach ($relPath in $requiredObsFiles) {
-    $full = Join-Path $ObsDir $relPath
-    if (-not (Test-Path -LiteralPath $full)) {
-        throw "Required OBS component missing after extraction/stripping: $full"
-    }
-}
 
-# 5. Copy OBS portable templates into obs-portable/config/obs-studio/
-Write-Host "[obs] Applying portable configuration templates..."
-$templateMap = @(
-    @{ Src = "portable_mode.txt";         Dst = "portable_mode.txt" },
-    @{ Src = "global.ini";                Dst = "config\obs-studio\global.ini" },
-    @{ Src = "scene-template.json";       Dst = "config\obs-studio\basic\scenes\PUBGAutoRec.json" },
-    @{ Src = "obs-websocket-config.json"; Dst = "config\obs-studio\plugin_config\obs-websocket\config.json" }
+$liteRequiredEntries = @(
+    "PUBGAutoRec.exe",
+    "bin/ffmpeg.exe",
+    "cache/",
+    "clips/",
+    "exports/"
 )
 
-New-Item -ItemType Directory -Path (Join-Path $ObsDir "config\obs-studio\basic\profiles\PUBGAutoRec") -Force | Out-Null
+$fullRequiredEntries = $liteRequiredEntries + $obsRequiredEntries
 
-foreach ($entry in $templateMap) {
-    $srcPath = Join-Path $TemplatesDir $entry.Src
-    $dstPath = Join-Path $ObsDir $entry.Dst
-    if (-not (Test-Path -LiteralPath $srcPath)) {
-        throw "Missing OBS template file: $srcPath"
-    }
-    $dstParent = Split-Path -Parent $dstPath
-    if (-not (Test-Path -LiteralPath $dstParent)) {
-        New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
-    }
-    Copy-Item -LiteralPath $srcPath -Destination $dstPath -Force
+$producedZips = [System.Collections.Generic.List[string]]::new()
+
+if ($BuildFull) {
+    New-PortableZip `
+        -SourceDir $DistFullDir `
+        -ZipPath $FullZipPath `
+        -IncludeBaseDir $false `
+        -MaxSizeMB $MaxFullZipSizeMB `
+        -Label "full" `
+        -RequiredEntries $fullRequiredEntries
+    $producedZips.Add($FullZipPath)
 }
 
-# 6. Download Gyan FFmpeg essentials and extract ONLY bin/ffmpeg.exe
-$ffmpegZipCache = Join-Path $tempDir "ffmpeg-release-essentials.zip"
-Invoke-CachedDownload -Url $FfmpegUrl -Destination $ffmpegZipCache -MinBytes 20MB
-
-Write-Host "[ffmpeg] Extracting only bin/ffmpeg.exe..."
-Add-Type -AssemblyName System.IO.Compression.FileSystem
-$destFfmpeg = Join-Path $BinDir "ffmpeg.exe"
-$zipArchive = [System.IO.Compression.ZipFile]::OpenRead($ffmpegZipCache)
-try {
-    $ffmpegEntry = $zipArchive.Entries | Where-Object { $_.FullName -match '(^|/)bin/ffmpeg\.exe$' } | Select-Object -First 1
-    if ($null -eq $ffmpegEntry) {
-        throw "Could not locate bin/ffmpeg.exe inside $ffmpegZipCache"
-    }
-    [System.IO.Compression.ZipFileExtensions]::ExtractToFile($ffmpegEntry, $destFfmpeg, $true)
-} finally {
-    $zipArchive.Dispose()
+if ($BuildLite) {
+    New-PortableZip `
+        -SourceDir $DistLiteDir `
+        -ZipPath $LiteZipPath `
+        -IncludeBaseDir $false `
+        -MaxSizeMB $MaxLiteZipSizeMB `
+        -Label "lite" `
+        -RequiredEntries $liteRequiredEntries `
+        -ForbiddenPrefixes @("obs-portable/")
+    $producedZips.Add($LiteZipPath)
 }
 
-if (-not (Test-Path -LiteralPath $destFfmpeg) -or (Get-Item -LiteralPath $destFfmpeg).Length -lt 10MB) {
-    throw "Extracted ffmpeg.exe is missing or unexpectedly small: $destFfmpeg"
+if ($BuildObs) {
+    New-PortableZip `
+        -SourceDir $ObsDir `
+        -ZipPath $ObsZipPath `
+        -IncludeBaseDir $true `
+        -MaxSizeMB $MaxObsZipSizeMB `
+        -Label "obs" `
+        -RequiredEntries $obsRequiredEntries `
+        -RequiredPrefix "obs-portable/"
+    $producedZips.Add($ObsZipPath)
 }
 
-# 7. Compress dist-portable/* into OutputZip and enforce size sanity guard
-$outputParent = Split-Path -Parent $OutputZip
-if (-not [string]::IsNullOrWhiteSpace($outputParent) -and -not (Test-Path -LiteralPath $outputParent)) {
-    New-Item -ItemType Directory -Path $outputParent -Force | Out-Null
-}
-if (Test-Path -LiteralPath $OutputZip) {
-    Remove-Item -LiteralPath $OutputZip -Force
-}
-
-Write-Host "[zip] Compressing $DistDir into $OutputZip..."
-Compress-Archive -Path (Join-Path $DistDir "*") -DestinationPath $OutputZip -CompressionLevel Optimal -Force
-
-$zipSizeBytes = (Get-Item -LiteralPath $OutputZip).Length
-$zipSizeMB = [math]::Round($zipSizeBytes / 1MB, 2)
-Write-Host "[done] Portable package created: $OutputZip ($zipSizeMB MB)"
-
-if ($zipSizeMB -ge $MaxZipSizeMB) {
-    throw "Portable package size sanity check failed: $zipSizeMB MB >= $MaxZipSizeMB MB limit. Verify OBS browser/CEF stripping."
-}
+# 7. Write SHA256SUMS.txt (lowercase sha256, two spaces, filename, LF, UTF-8 no BOM)
+$ChecksumPath = Join-Path $OutputDir "SHA256SUMS.txt"
+Write-Sha256Sums -ZipPaths $producedZips.ToArray() -ChecksumPath $ChecksumPath

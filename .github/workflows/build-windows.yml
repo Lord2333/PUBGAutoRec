@@ -54,11 +54,13 @@ jobs:
           pnpm build
 
   build-windows-portable:
-    name: Build Windows Portable ZIP
+    name: Build Windows Portable Packages
     runs-on: windows-latest
     needs: test
     permissions:
       contents: write
+    env:
+      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.1' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -91,21 +93,43 @@ jobs:
       - name: Build Tauri v2 Windows release binary (no installer)
         run: pnpm exec tauri build --no-bundle
 
-      - name: Assemble Windows portable ZIP
+      - name: Assemble Windows portable packages (full, lite, obs + SHA256SUMS)
         shell: pwsh
-        run: pwsh -File scripts/package-portable.ps1 -Version alpha0.1
+        run: pwsh -File scripts/package-portable.ps1 -Version "$env:RELEASE_VERSION" -Variant all
 
-      - name: Upload portable ZIP artifact
+      - name: Upload portable release artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: PUBGAutoRec-alpha0.1-win-x64-portable
-          path: PUBGAutoRec-alpha0.1-win-x64-portable.zip
+          name: PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64-portable
+          path: |
+            PUBGAutoRec-*-win-x64-portable-full.zip
+            PUBGAutoRec-*-win-x64-portable-lite.zip
+            PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
+            SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: PUBGAutoRec-alpha0.1-win-x64-portable.zip
+          name: "PUBGAutoRec ${{ github.ref_name }}"
+          files: |
+            PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64-portable-full.zip
+            PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64-portable-lite.zip
+            PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
+            SHA256SUMS.txt
+          fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
           generate_release_notes: true
+          body: |
+            ## 下载说明（Windows 10/11 x64 绿色便携版）
+
+            | 文件名 | 包含内容 | 适用场景 |
+            | --- | --- | --- |
+            | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-full.zip` | 主程序 + FFmpeg + 精简 OBS `30.2.3` | 首次使用 / 网吧一步解压即用（推荐） |
+            | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-lite.zip` | 主程序 + FFmpeg（不含 OBS） | 已有精简 OBS / 后续版本轻量覆盖升级 / 或自带 OBS 连接 `127.0.0.1:44551` |
+            | `PUBGAutoRec-obs-30.2.3-slim-win-x64.zip` | 本项目精简预配置版 OBS `30.2.3`（顶层 `obs-portable/`） | 与轻量包解压至同一目录即可合并为完整便携环境，无需重复下载 |
+
+            > **合并使用说明**：将 `portable-lite` 与 `obs-30.2.3-slim` 解压到**同一个文件夹**，合并后的目录结构与 `portable-full` 完全一致（包含 `PUBGAutoRec.exe`、`bin/ffmpeg.exe` 与 `obs-portable/`）。
+            >
+            > **校验说明**：可通过 `SHA256SUMS.txt` 校验压缩包完整性（PowerShell：`Get-FileHash <zip文件名> -Algorithm SHA256`）。
