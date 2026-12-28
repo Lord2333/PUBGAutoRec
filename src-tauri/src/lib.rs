@@ -2,6 +2,7 @@ pub mod commands;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +11,7 @@ use pubgautorec_core::ffmpeg;
 use pubgautorec_core::obs_controller::{
     self, DisplaySize, ObsClient, ObsConnectionState, ObsWsClient,
 };
+use pubgautorec_core::plugins::SecretDirManager;
 use pubgautorec_core::recorder_loop::{RealSystemEnv, RecorderCoordinator, RecorderEvent};
 use pubgautorec_core::AppError;
 use tauri::{AppHandle, Emitter, Manager};
@@ -19,8 +21,9 @@ use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::{
-    AppState, ManualMarkPayload, RecorderCmd, EVENT_APP_WARNING, EVENT_MANUAL_MARK,
-    EVENT_MATCH_PROCESSED, EVENT_OBS_STATUS,
+    should_intercept_close, AppState, CloseConfirmNeededPayload, ManualMarkPayload, RecorderCmd,
+    EVENT_APP_WARNING, EVENT_CLOSE_CONFIRM_NEEDED, EVENT_MANUAL_MARK, EVENT_MATCH_PROCESSED,
+    EVENT_OBS_STATUS,
 };
 
 const RECORDER_TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -50,6 +53,7 @@ fn load_startup_config(app_root: &Path) -> LoadedConfig {
                             cache_dir: app_root.join("cache"),
                             clips_dir: app_root.join("clips"),
                             export_dir: app_root.join("exports"),
+                            plugins_dir: app_root.join("plugins"),
                             demos_dir: None,
                             watermark_image: None,
                         },
@@ -665,10 +669,33 @@ pub fn run() {
     let (recorder_tx, recorder_rx) = mpsc::channel::<RecorderCmd>(64);
     let app_state = AppState::new(app_root.clone(), loaded, recorder_tx);
 
-    tauri::Builder::default()
+    SecretDirManager::sweep_stale_sessions(
+        &std::env::temp_dir(),
+        &initial_paths.plugins_dir,
+        initial_config.plugins.ephemeral_auth_on_exit,
+        Some(app_state.plugin_host.secrets().session_name()),
+    );
+
+    let app = tauri::Builder::default()
         .manage(app_state)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                if let Some(state) = app.try_state::<AppState>() {
+                    let active_count = state.upload_jobs.active_count();
+                    let force_exiting = state.force_exiting.load(Ordering::SeqCst);
+                    if should_intercept_close(active_count, force_exiting) {
+                        api.prevent_close();
+                        let payload = CloseConfirmNeededPayload { active_count };
+                        if let Err(err) = app.emit(EVENT_CLOSE_CONFIRM_NEEDED, &payload) {
+                            warn!("Failed to emit close-confirm-needed event: {err}");
+                        }
+                    }
+                }
+            }
+        })
         .setup(move |app| {
             let app_handle = app.handle().clone();
 
@@ -727,9 +754,30 @@ pub fn run() {
             commands::open_folder,
             commands::toggle_manual_recording,
             commands::trigger_manual_mark,
+            commands::list_plugins,
+            commands::plugin_auth_status,
+            commands::plugin_auth_login,
+            commands::cancel_plugin_auth,
+            commands::plugin_auth_logout,
+            commands::start_upload,
+            commands::cancel_upload,
+            commands::get_export_meta,
+            commands::confirm_exit_cancel_uploads,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running PUBGAutoRec Tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building PUBGAutoRec Tauri application");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            if let Some(state) = app_handle.try_state::<AppState>() {
+                commands::shutdown_plugins_and_cleanup_secrets(
+                    &state.upload_jobs,
+                    &state.auth_sessions,
+                    &state.plugin_host,
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]
