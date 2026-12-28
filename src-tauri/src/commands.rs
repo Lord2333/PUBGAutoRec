@@ -1999,7 +1999,10 @@ mod tests {
         assert_eq!(bs_val["app_semver"], "0.2.0-alpha.2");
         assert_eq!(bs_val["config"]["plugins"]["ephemeral_auth_on_exit"], false);
         assert!(bs_val["config"]["plugins"]["last_plugin_id"].is_null());
-        assert_eq!(bs_val["paths"]["plugins_dir"], "/tmp/pubgautorec-test/plugins");
+        assert_eq!(
+            bs_val["paths"]["plugins_dir"],
+            root.join("plugins").to_string_lossy().as_ref()
+        );
         assert_eq!(bs_val["obs_state"]["state"], "recording");
         assert_eq!(bs_val["obs_state"]["started_at_utc_ms"], 1_798_460_130_000_i64);
         assert_eq!(bs_val["storage_stats"]["clips_bytes"], 2048);
