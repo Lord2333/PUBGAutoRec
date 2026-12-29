@@ -995,12 +995,12 @@ pub fn derive_export_meta(
 fn strip_windows_verbatim_prefix(path: &Path) -> String {
     #[cfg(windows)]
     {
-        if let Some(s) = path.to_str() {
-            if let Some(rest) = s.strip_prefix(r"\\?\") {
-                if !rest.starts_with("UNC\\") {
-                    return rest.to_string();
-                }
-            }
+        if let Some(rest) = path
+            .to_str()
+            .and_then(|s| s.strip_prefix(r"\\?\"))
+            .filter(|rest| !rest.starts_with("UNC\\"))
+        {
+            return rest.to_string();
         }
     }
     path.to_string_lossy().into_owned()
