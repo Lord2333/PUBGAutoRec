@@ -7,6 +7,7 @@ import {
   ListVideo,
   Star,
   Trash2,
+  Volume2,
 } from 'lucide-react';
 import { getMapThumbnail } from '@/assets/maps';
 import { VideoStage } from '@/components/VideoStage';
@@ -15,6 +16,7 @@ import { useAppStore } from '@/store/useAppStore';
 import type {
   ClipEvent,
   EventType,
+  ExportAudioMode,
   ExportSegmentInput,
   MatchClip,
   MatchManifest,
@@ -137,12 +139,16 @@ export function MontageView() {
   const config = useAppStore((s) => s.config);
   const paths = useAppStore((s) => s.paths);
   const exportJob = useAppStore((s) => s.exportJob);
+  const exportAudioMode = useAppStore((s) => s.exportAudioMode);
   const volume = useAppStore((s) => s.volume);
   const muted = useAppStore((s) => s.muted);
 
   const addToMontage = useAppStore((s) => s.addToMontage);
   const updateMontageDraft = useAppStore((s) => s.updateMontageDraft);
+  const setExportAudioMode = useAppStore((s) => s.setExportAudioMode);
   const startExport = useAppStore((s) => s.startExport);
+
+  const safeExportAudioMode: ExportAudioMode = exportAudioMode ?? 'all';
 
   const [selectedMatchFolder, setSelectedMatchFolder] = useState<string>('all');
   const [favoritesOnly, setFavoritesOnly] = useState<boolean>(false);
@@ -404,7 +410,7 @@ export function MontageView() {
       trim_start_sec: item.trim_start_sec,
       trim_end_sec: item.trim_end_sec,
     }));
-    void startExport('Montage', segments);
+    void startExport('Montage', segments, safeExportAudioMode);
   };
 
   const isExporting = exportJob?.status === 'running';
@@ -898,7 +904,7 @@ export function MontageView() {
           </div>
         </div>
 
-        {/* Footer: total montage summary + Export CTA */}
+        {/* Footer: total montage summary + Export Audio Track + Export CTA */}
         <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-white/8 bg-[#14171F] px-5 py-3">
           <div className="flex items-center gap-3 text-xs text-slate-300 tabular-nums">
             <span>
@@ -917,15 +923,38 @@ export function MontageView() {
             </span>
           </div>
 
-          <button
-            type="button"
-            disabled={resolvedQueue.length === 0 || isExporting}
-            onClick={handleExportMontage}
-            className="inline-flex items-center gap-2 rounded-lg bg-[#F5A623] px-4 py-2 text-xs font-semibold text-[#0F1116] shadow-[0_0_20px_rgba(245,166,35,0.2)] hover:bg-[#FFB84D] disabled:opacity-40 disabled:shadow-none transition-colors cursor-pointer"
-          >
-            <Clapperboard className="h-4 w-4" aria-hidden="true" />
-            合成导出合集 MP4
-          </button>
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="relative inline-flex items-center">
+              <Volume2
+                className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-slate-400"
+                aria-hidden="true"
+              />
+              <select
+                aria-label="导出音轨"
+                data-testid="montage-export-audio-select"
+                value={safeExportAudioMode}
+                disabled={isExporting}
+                onChange={(e) => setExportAudioMode(e.target.value as ExportAudioMode)}
+                title="选择本次合集导出的音轨模式"
+                className="h-8 rounded-lg border border-white/10 bg-[#181B23] hover:border-white/20 focus:border-[#F5A623]/70 pl-7 pr-2.5 text-xs font-medium text-slate-200 outline-none transition-colors cursor-pointer disabled:opacity-50"
+              >
+                <option value="all">保留全部声音</option>
+                <option value="exclude_mic">剔除麦克风</option>
+                <option value="game_only">纯游戏原声</option>
+                <option value="mute">静音</option>
+              </select>
+            </div>
+
+            <button
+              type="button"
+              disabled={resolvedQueue.length === 0 || isExporting}
+              onClick={handleExportMontage}
+              className="inline-flex items-center gap-2 rounded-lg bg-[#F5A623] px-4 py-2 text-xs font-semibold text-[#0F1116] shadow-[0_0_20px_rgba(245,166,35,0.2)] hover:bg-[#FFB84D] disabled:opacity-40 disabled:shadow-none transition-colors cursor-pointer"
+            >
+              <Clapperboard className="h-4 w-4" aria-hidden="true" />
+              合成导出合集 MP4
+            </button>
+          </div>
         </footer>
       </section>
     </div>

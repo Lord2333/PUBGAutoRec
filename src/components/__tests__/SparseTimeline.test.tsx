@@ -385,6 +385,7 @@ describe('ClipActionBar', () => {
       activeClipId: 'clip_01',
       config: structuredClone(DEFAULT_APP_CONFIG),
       exportJob: null,
+      exportAudioMode: 'all',
       toggleClipFavorite,
       deleteClip,
       applyRetainWindow,
@@ -436,14 +437,18 @@ describe('ClipActionBar', () => {
     await act(async () => {
       fireEvent.click(screen.getByTestId('export-match-btn'));
     });
-    expect(startExport).toHaveBeenCalledWith('Erangel', [
-      {
-        match_folder: '2026-12-28_20-15-30_Erangel_4K_#3',
-        clip_id: 'clip_01',
-        trim_start_sec: 15,
-        trim_end_sec: 53,
-      },
-    ]);
+    expect(startExport).toHaveBeenCalledWith(
+      'Erangel',
+      [
+        {
+          match_folder: '2026-12-28_20-15-30_Erangel_4K_#3',
+          clip_id: 'clip_01',
+          trim_start_sec: 15,
+          trim_end_sec: 53,
+        },
+      ],
+      'all',
+    );
   });
 
   it('disables export CTA when no clips are selected', () => {

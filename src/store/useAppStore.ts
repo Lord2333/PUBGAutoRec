@@ -2,8 +2,10 @@ import { create } from 'zustand';
 import { ipc } from '@/lib/ipc';
 import type {
   AppConfig,
+  CloseConfirmNeededEvent,
   DiscoveredPlugin,
   EventFilter,
+  ExportAudioMode,
   ExportedVideoInfo,
   ExportFinishedEvent,
   ExportJobState,
@@ -17,14 +19,19 @@ import type {
   MontageDraft,
   MontageItem,
   NavTab,
+  ObsAudioDevices,
   ObsConnectionState,
   OpenFolderKind,
   PluginAuthResult,
   PluginManifest,
   PluginQrEvent,
+  PubgReplayCheckResult,
   ResolvedPaths,
+  RoughCutJobRecord,
   StorageStats,
   ToastItem,
+  UpdateCheckResult,
+  UpdateProgressEvent,
   UploadFinishedEvent,
   UploadJobState,
   UploadProgressEvent,
@@ -33,6 +40,7 @@ import type {
 } from '@/types/ipc';
 
 const MAX_TOASTS = 5;
+const MAX_ROUGH_CUT_JOBS = 20;
 const MAX_BUFFERED_EXPORT_JOBS = 16;
 const MAX_BUFFERED_UPLOAD_JOBS = 32;
 const TOAST_LEVELS = new Set<ToastItem['level']>([
@@ -208,6 +216,31 @@ function sortMatchesNewestFirst(matches: MatchManifest[]): MatchManifest[] {
   return [...matches].sort((a, b) => b.started_at_ms - a.started_at_ms);
 }
 
+function sortAndCapRoughCutJobs(
+  jobs: RoughCutJobRecord[],
+): RoughCutJobRecord[] {
+  return [...jobs]
+    .sort((a, b) => b.updated_at_ms - a.updated_at_ms)
+    .slice(0, MAX_ROUGH_CUT_JOBS);
+}
+
+function upsertRoughCutJob(
+  jobs: RoughCutJobRecord[],
+  incoming: RoughCutJobRecord,
+): RoughCutJobRecord[] {
+  const without = jobs.filter((j) => j.job_id !== incoming.job_id);
+  return sortAndCapRoughCutJobs([incoming, ...without]);
+}
+
+function shouldOpenReplayModal(
+  result: PubgReplayCheckResult | null | undefined,
+): boolean {
+  return (
+    result?.status === 'auto_enabled' ||
+    result?.status === 'disabled_while_running'
+  );
+}
+
 function replaceMatch(
   matches: MatchManifest[],
   updated: MatchManifest,
@@ -275,6 +308,16 @@ export interface AppStoreState {
   exportedVideos: ExportedVideoInfo[];
   storageStats: StorageStats;
   obsState: ObsConnectionState;
+  pubgRunning: boolean;
+  roughCutJobs: RoughCutJobRecord[];
+  pubgReplayCheck: PubgReplayCheckResult | null;
+  pubgReplayModalOpen: boolean;
+  availableUpdate: UpdateCheckResult | null;
+  updateProgress: UpdateProgressEvent | null;
+  updateDownloading: boolean;
+  updateChecking: boolean;
+  obsAudioDevices: ObsAudioDevices;
+  exportAudioMode: ExportAudioMode;
   settingsOpen: boolean;
   exportJob: ExportJobState | null;
   toasts: ToastItem[];
@@ -288,6 +331,7 @@ export interface AppStoreState {
   activeQr: PluginQrEvent | null;
   closeConfirmOpen: boolean;
   closeConfirmActiveCount: number;
+  closeConfirmPayload: CloseConfirmNeededEvent | null;
 
   bootstrap: () => Promise<void>;
   setActiveNav: (nav: NavTab) => void;
@@ -326,7 +370,11 @@ export interface AppStoreState {
     (items: MontageItem[]): Promise<void>;
   };
   startExport: {
-    (label: string, segments: ExportSegmentInput[]): Promise<void>;
+    (
+      label: string,
+      segments: ExportSegmentInput[],
+      audioMode?: ExportAudioMode,
+    ): Promise<void>;
     (req: ExportRequest): Promise<void>;
   };
   cancelExport: (jobId?: string) => Promise<void>;
@@ -346,6 +394,24 @@ export interface AppStoreState {
   handleObsStateChanged: (obsState: ObsConnectionState) => void;
   handleExportProgress: (progress: ExportProgressEvent) => void;
   handleExportFinished: (finished: ExportFinishedEvent) => void;
+  setPubgRunning: (running: boolean) => void;
+  refreshPubgStatus: () => Promise<boolean>;
+  checkPubgReplay: (
+    autoFix: boolean,
+    forceInsert?: boolean,
+  ) => Promise<PubgReplayCheckResult | null>;
+  handlePubgReplayAlert: (result: PubgReplayCheckResult) => void;
+  dismissPubgReplayModal: () => void;
+  refreshObsAudioDevices: () => Promise<ObsAudioDevices | null>;
+  handleRoughCutStatus: (job: RoughCutJobRecord) => void;
+  retryRoughCut: (jobId: string) => Promise<void>;
+  dismissRoughCutJob: (jobId: string) => Promise<void>;
+  handleUpdateAvailable: (result: UpdateCheckResult) => void;
+  handleUpdateProgress: (evt: UpdateProgressEvent) => void;
+  checkForUpdates: () => Promise<UpdateCheckResult | null>;
+  startUpdateDownload: () => Promise<void>;
+  cancelUpdateDownload: () => Promise<void>;
+  setExportAudioMode: (mode: ExportAudioMode) => void;
   refreshPlugins: (silent?: boolean) => Promise<void>;
   checkPluginAuth: (pluginId: string) => Promise<PluginAuthResult | null>;
   loginPlugin: (
@@ -363,15 +429,19 @@ export interface AppStoreState {
   handleUploadProgress: (progress: UploadProgressEvent) => void;
   handleUploadFinished: (finished: UploadFinishedEvent) => void;
   handlePluginQr: (event: PluginQrEvent) => void;
-  setCloseConfirmOpen: (open: boolean, activeCount?: number) => void;
+  setCloseConfirmOpen: (
+    open: boolean,
+    payloadOrCount?: CloseConfirmNeededEvent | number,
+  ) => void;
+  confirmAppExit: (reason?: string) => Promise<void>;
   confirmForceExit: () => Promise<void>;
 }
 
 export const INITIAL_STORE_STATE = {
   initialized: false,
   loading: false,
-  appDisplayVersion: 'alpha0.2',
-  appSemver: '0.2.0-alpha.2',
+  appDisplayVersion: 'alpha0.3',
+  appSemver: '0.3.0-alpha.3',
   activeNav: 'library' as NavTab,
   config: null as AppConfig | null,
   paths: null as ResolvedPaths | null,
@@ -392,6 +462,16 @@ export const INITIAL_STORE_STATE = {
     exports_bytes: 0,
   } as StorageStats,
   obsState: { state: 'disconnected' } as ObsConnectionState,
+  pubgRunning: false,
+  roughCutJobs: [] as RoughCutJobRecord[],
+  pubgReplayCheck: null as PubgReplayCheckResult | null,
+  pubgReplayModalOpen: false,
+  availableUpdate: null as UpdateCheckResult | null,
+  updateProgress: null as UpdateProgressEvent | null,
+  updateDownloading: false,
+  updateChecking: false,
+  obsAudioDevices: { desktop: [], mic: [] } as ObsAudioDevices,
+  exportAudioMode: 'all' as ExportAudioMode,
   settingsOpen: false,
   exportJob: null as ExportJobState | null,
   toasts: [] as ToastItem[],
@@ -405,6 +485,7 @@ export const INITIAL_STORE_STATE = {
   activeQr: null as PluginQrEvent | null,
   closeConfirmOpen: false,
   closeConfirmActiveCount: 0,
+  closeConfirmPayload: null as CloseConfirmNeededEvent | null,
 };
 
 export const useAppStore = create<AppStoreState>((set, get) => {
@@ -482,12 +563,13 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         const sortedMatches = sortMatchesNewestFirst(data.matches ?? []);
         const newestMatch = sortedMatches[0] ?? null;
         const firstClip = newestMatch?.clips[0] ?? null;
+        const replayCheck = data.pubg_replay_check ?? null;
 
         set({
           initialized: true,
           loading: false,
-          appDisplayVersion: data.app_display_version || 'alpha0.2',
-          appSemver: data.app_semver || '0.2.0-alpha.2',
+          appDisplayVersion: data.app_display_version || 'alpha0.3',
+          appSemver: data.app_semver || '0.3.0-alpha.3',
           config: data.config,
           paths: data.paths,
           matches: sortedMatches,
@@ -503,6 +585,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
             exports_bytes: 0,
           },
           obsState: data.obs_state ?? { state: 'disconnected' },
+          pubgRunning: Boolean(data.pubg_running),
+          roughCutJobs: sortAndCapRoughCutJobs(
+            Array.isArray(data.rough_cut_jobs) ? data.rough_cut_jobs : [],
+          ),
+          pubgReplayCheck: replayCheck,
+          pubgReplayModalOpen: shouldOpenReplayModal(replayCheck),
+          availableUpdate: data.available_update ?? null,
+          updateProgress: null,
+          updateDownloading: false,
+          updateChecking: false,
+          exportAudioMode: data.config?.default_export_audio_mode ?? 'all',
         });
 
         for (const warning of data.warnings ?? []) {
@@ -911,6 +1004,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       const prevPaths = get().paths;
       const prevEphemeral =
         get().config?.plugins?.ephemeral_auth_on_exit ?? false;
+      const prevDefaultAudioMode =
+        get().config?.default_export_audio_mode ?? 'all';
       try {
         const loaded = await ipc.saveAppConfig(config);
         const resolvedLoaded: LoadedConfig =
@@ -930,10 +1025,16 @@ export const useAppStore = create<AppStoreState>((set, get) => {
                 warnings: [],
               };
 
-        set({
+        const nextDefaultAudioMode =
+          resolvedLoaded.config.default_export_audio_mode ?? 'all';
+        set((state) => ({
           config: resolvedLoaded.config,
           paths: resolvedLoaded.paths,
-        });
+          exportAudioMode:
+            prevDefaultAudioMode !== nextDefaultAudioMode
+              ? nextDefaultAudioMode
+              : state.exportAudioMode,
+        }));
 
         const clipsDirChanged =
           prevPaths !== null &&
@@ -1143,11 +1244,23 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     startExport: (async (
       labelOrReq: string | ExportRequest,
       maybeSegments?: ExportSegmentInput[],
+      maybeAudioMode?: ExportAudioMode,
     ) => {
+      const resolvedAudioMode =
+        typeof labelOrReq === 'string'
+          ? (maybeAudioMode ?? get().exportAudioMode)
+          : (labelOrReq.audio_mode ?? get().exportAudioMode);
       const req: ExportRequest =
         typeof labelOrReq === 'string'
-          ? { label: labelOrReq, segments: maybeSegments ?? [] }
-          : labelOrReq;
+          ? {
+              label: labelOrReq,
+              segments: maybeSegments ?? [],
+              audio_mode: resolvedAudioMode,
+            }
+          : {
+              ...labelOrReq,
+              audio_mode: resolvedAudioMode,
+            };
 
       if (!req.segments || req.segments.length === 0) {
         pushToastImpl('warning', '请至少选择一个素材片段再导出');
@@ -1324,6 +1437,218 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         refreshExportedVideosSilently();
         refreshStorageStatsSilently();
       }
+    },
+
+    setPubgRunning: (running) => {
+      set({ pubgRunning: Boolean(running) });
+    },
+
+    refreshPubgStatus: async () => {
+      try {
+        const running = await ipc.checkPubgStatus();
+        const normalized = Boolean(running);
+        set({ pubgRunning: normalized });
+        return normalized;
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '检测 PUBG 进程状态失败'));
+        return get().pubgRunning;
+      }
+    },
+
+    checkPubgReplay: async (autoFix, forceInsert) => {
+      try {
+        const result = await ipc.checkPubgReplaySetting(autoFix, forceInsert);
+        set((state) => ({
+          pubgReplayCheck: result,
+          pubgReplayModalOpen: shouldOpenReplayModal(result)
+            ? true
+            : result.status === 'enabled'
+              ? false
+              : state.pubgReplayModalOpen,
+        }));
+        if (result.status === 'enabled') {
+          pushToastImpl(
+            'success',
+            result.message || 'PUBG 回放（Demo）录制已开启',
+          );
+        } else if (result.status === 'disabled_while_running') {
+          pushToastImpl(
+            'warning',
+            result.message || '检测到 PUBG 正在运行且回放录制已关闭',
+          );
+        } else if (result.status === 'disabled') {
+          pushToastImpl(
+            'warning',
+            result.message || 'PUBG 回放（Demo）录制处于关闭状态',
+          );
+        } else if (
+          result.status === 'not_configured' ||
+          result.status === 'file_not_found'
+        ) {
+          pushToastImpl(
+            'info',
+            result.message || '未检测到 PUBG 回放配置，请先启动一次游戏',
+          );
+        } else if (result.status === 'error') {
+          pushToastImpl('error', result.message || '检查 PUBG 回放配置失败');
+        }
+        return result;
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '检查 PUBG 回放配置失败'));
+        return null;
+      }
+    },
+
+    handlePubgReplayAlert: (result) => {
+      set((state) => ({
+        pubgReplayCheck: result,
+        pubgReplayModalOpen: shouldOpenReplayModal(result)
+          ? true
+          : result.status === 'enabled'
+            ? false
+            : state.pubgReplayModalOpen,
+      }));
+    },
+
+    dismissPubgReplayModal: () => {
+      set({ pubgReplayModalOpen: false });
+    },
+
+    refreshObsAudioDevices: async () => {
+      try {
+        const devices = await ipc.listObsAudioDevices();
+        const normalized: ObsAudioDevices = {
+          desktop: Array.isArray(devices?.desktop) ? devices.desktop : [],
+          mic: Array.isArray(devices?.mic) ? devices.mic : [],
+        };
+        set({ obsAudioDevices: normalized });
+        return normalized;
+      } catch (err) {
+        pushToastImpl('warning', errorMessage(err, '获取 OBS 音频设备列表失败'));
+        return null;
+      }
+    },
+
+    handleRoughCutStatus: (job) => {
+      set((state) => ({
+        roughCutJobs: upsertRoughCutJob(state.roughCutJobs, job),
+      }));
+    },
+
+    retryRoughCut: async (jobId) => {
+      if (!jobId) {
+        return;
+      }
+      try {
+        await ipc.retryRoughCut(jobId);
+        pushToastImpl('info', '已重新提交粗剪任务');
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '重试粗剪失败'));
+      }
+    },
+
+    dismissRoughCutJob: async (jobId) => {
+      if (!jobId) {
+        return;
+      }
+      const prevJobs = get().roughCutJobs;
+      set({
+        roughCutJobs: prevJobs.filter((j) => j.job_id !== jobId),
+      });
+      try {
+        await ipc.dismissRoughCutJob(jobId);
+      } catch (err) {
+        set({ roughCutJobs: prevJobs });
+        pushToastImpl('error', errorMessage(err, '清除粗剪记录失败'));
+      }
+    },
+
+    handleUpdateAvailable: (result) => {
+      set({ availableUpdate: result });
+    },
+
+    handleUpdateProgress: (evt) => {
+      const normalized: UpdateProgressEvent = {
+        downloaded_bytes: Math.max(0, evt.downloaded_bytes),
+        total_bytes: Math.max(0, evt.total_bytes),
+        percent: Math.min(100, Math.max(0, evt.percent)),
+        stage: evt.stage,
+      };
+      const isTerminal =
+        normalized.stage === 'ready' ||
+        normalized.stage === 'cancelled' ||
+        normalized.stage === 'error';
+      set({
+        updateProgress: normalized,
+        updateDownloading: !isTerminal,
+      });
+    },
+
+    checkForUpdates: async () => {
+      if (get().updateChecking) {
+        return get().availableUpdate;
+      }
+      set({ updateChecking: true });
+      try {
+        const result = await ipc.checkForUpdates();
+        set({
+          availableUpdate: result,
+          updateChecking: false,
+        });
+        if (result.has_update) {
+          pushToastImpl(
+            'info',
+            `发现新版本 ${result.latest_tag || result.latest_version || ''}`.trim(),
+          );
+        } else {
+          pushToastImpl('success', '当前已是最新版本');
+        }
+        return result;
+      } catch (err) {
+        set({ updateChecking: false });
+        pushToastImpl('error', errorMessage(err, '检查更新失败'));
+        return null;
+      }
+    },
+
+    startUpdateDownload: async () => {
+      if (get().updateDownloading) {
+        return;
+      }
+      set({
+        updateDownloading: true,
+        updateProgress: {
+          downloaded_bytes: 0,
+          total_bytes: get().availableUpdate?.size_bytes ?? 0,
+          percent: 0,
+          stage: 'downloading',
+        },
+      });
+      try {
+        await ipc.downloadAndApplyUpdate();
+      } catch (err) {
+        set({ updateProgress: null });
+        pushToastImpl('error', errorMessage(err, '下载或应用更新失败'));
+      } finally {
+        set({ updateDownloading: false });
+      }
+    },
+
+    cancelUpdateDownload: async () => {
+      try {
+        await ipc.cancelUpdateDownload();
+        set({
+          updateDownloading: false,
+          updateProgress: null,
+        });
+        pushToastImpl('info', '已取消更新下载');
+      } catch (err) {
+        pushToastImpl('error', errorMessage(err, '取消更新下载失败'));
+      }
+    },
+
+    setExportAudioMode: (mode) => {
+      set({ exportAudioMode: mode });
     },
 
     refreshPlugins: async (silent = false) => {
@@ -1768,37 +2093,105 @@ export const useAppStore = create<AppStoreState>((set, get) => {
       });
     },
 
-    setCloseConfirmOpen: (open, activeCount) => {
+    setCloseConfirmOpen: (open, payloadOrCount) => {
       set((state) => {
         if (!open) {
           return {
             closeConfirmOpen: false,
             closeConfirmActiveCount: 0,
+            closeConfirmPayload: null,
           };
         }
+
+        const runningUploads = Object.values(state.uploadJobs).filter(
+          (j) => j.status === 'running',
+        ).length;
+
+        if (payloadOrCount && typeof payloadOrCount === 'object') {
+          const derivedCount =
+            (payloadOrCount.active_uploads ?? 0) +
+            (payloadOrCount.is_recording ? 1 : 0) +
+            (payloadOrCount.active_rough_cuts ? 1 : 0) +
+            (payloadOrCount.active_export ? 1 : 0);
+          const resolvedCount = Math.max(
+            1,
+            Number.isFinite(payloadOrCount.active_count) &&
+              payloadOrCount.active_count > 0
+              ? payloadOrCount.active_count
+              : derivedCount,
+          );
+          const normalizedPayload: CloseConfirmNeededEvent = {
+            active_count: resolvedCount,
+            active_uploads:
+              payloadOrCount.active_uploads ??
+              (derivedCount === 0 ? resolvedCount : runningUploads),
+            is_recording: Boolean(payloadOrCount.is_recording),
+            active_rough_cuts: Boolean(payloadOrCount.active_rough_cuts),
+            active_export: Boolean(payloadOrCount.active_export),
+            reason: payloadOrCount.reason ?? 'exit',
+          };
+          return {
+            closeConfirmOpen: true,
+            closeConfirmActiveCount: resolvedCount,
+            closeConfirmPayload: normalizedPayload,
+          };
+        }
+
         const computedActive =
-          typeof activeCount === 'number' && Number.isFinite(activeCount)
-            ? activeCount
-            : Object.values(state.uploadJobs).filter(
-                (j) => j.status === 'running',
-              ).length;
+          typeof payloadOrCount === 'number' && Number.isFinite(payloadOrCount)
+            ? payloadOrCount
+            : runningUploads;
+        const resolvedCount = Math.max(1, computedActive);
         return {
           closeConfirmOpen: true,
-          closeConfirmActiveCount: Math.max(1, computedActive),
+          closeConfirmActiveCount: resolvedCount,
+          closeConfirmPayload: {
+            active_count: resolvedCount,
+            active_uploads: resolvedCount,
+            is_recording: state.obsState.state === 'recording',
+            active_rough_cuts: state.roughCutJobs.some(
+              (j) =>
+                j.phase === 'queued' ||
+                j.phase === 'waiting_file' ||
+                j.phase === 'parsing' ||
+                j.phase === 'cutting',
+            ),
+            active_export: state.exportJob?.status === 'running',
+            reason: 'exit',
+          },
         };
       });
     },
 
-    confirmForceExit: async () => {
+    confirmAppExit: async (reason) => {
+      const resolvedReason =
+        reason ?? get().closeConfirmPayload?.reason ?? 'exit';
       set({
         closeConfirmOpen: false,
         closeConfirmActiveCount: 0,
+        closeConfirmPayload: null,
       });
       try {
-        await ipc.confirmExitCancelUploads();
+        if (typeof ipc.confirmAppExit === 'function') {
+          await ipc.confirmAppExit(resolvedReason);
+        } else {
+          await ipc.confirmExitCancelUploads();
+        }
       } catch (err) {
-        pushToastImpl('error', errorMessage(err, '退出并取消上传失败'));
+        pushToastImpl(
+          'error',
+          errorMessage(
+            err,
+            resolvedReason === 'update'
+              ? '确认停止任务并应用更新失败'
+              : '确认退出应用失败',
+          ),
+        );
       }
+    },
+
+    confirmForceExit: async () => {
+      await get().confirmAppExit('exit');
     },
   };
 });

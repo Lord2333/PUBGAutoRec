@@ -19,6 +19,8 @@ import { FoldersView } from '@/components/FoldersView';
 import { LeftRail } from '@/components/LeftRail';
 import { MatchStrip } from '@/components/MatchStrip';
 import { MontageView } from '@/components/MontageView';
+import { PubgReplayAlertModal } from '@/components/PubgReplayAlertModal';
+import { RoughCutQueuePanel } from '@/components/RoughCutQueuePanel';
 import { SettingsModal } from '@/components/SettingsModal';
 import { SparseTimeline } from '@/components/SparseTimeline';
 import { TopBar } from '@/components/TopBar';
@@ -78,8 +80,11 @@ export function App() {
   const settingsOpen = useAppStore((s) => s.settingsOpen);
   const exportJob = useAppStore((s) => s.exportJob);
   const uploadModalOpen = useAppStore((s) => s.uploadModalOpen);
+  const pubgReplayCheck = useAppStore((s) => s.pubgReplayCheck);
+  const pubgReplayModalOpen = useAppStore((s) => s.pubgReplayModalOpen);
   const closeConfirmOpen = useAppStore((s) => s.closeConfirmOpen);
   const closeConfirmActiveCount = useAppStore((s) => s.closeConfirmActiveCount);
+  const closeConfirmPayload = useAppStore((s) => s.closeConfirmPayload);
   const toasts = useAppStore((s) => s.toasts);
 
   const bootstrap = useAppStore((s) => s.bootstrap);
@@ -94,12 +99,14 @@ export function App() {
   const updateClipTrim = useAppStore((s) => s.updateClipTrim);
   const toggleManualRecording = useAppStore((s) => s.toggleManualRecording);
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen);
+  const checkPubgReplay = useAppStore((s) => s.checkPubgReplay);
   const setCloseConfirmOpen = useAppStore((s) => s.setCloseConfirmOpen);
-  const confirmForceExit = useAppStore((s) => s.confirmForceExit);
+  const confirmAppExit = useAppStore((s) => s.confirmAppExit);
   const dismissToast = useAppStore((s) => s.dismissToast);
 
   const [seekRequestSec, setSeekRequestSec] = useState<number | null>(null);
   const [forceExiting, setForceExiting] = useState(false);
+  const [recheckingReplay, setRecheckingReplay] = useState(false);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
 
   const activeMatch = useMemo(
@@ -127,6 +134,9 @@ export function App() {
         onObsStatus: (state) => {
           useAppStore.getState().handleObsStateChanged(state);
         },
+        onPubgStatus: (evt) => {
+          useAppStore.getState().setPubgRunning(evt.running);
+        },
         onMatchProcessed: (manifest) => {
           const store = useAppStore.getState();
           store.handleMatchProcessed(manifest);
@@ -134,6 +144,9 @@ export function App() {
             'success',
             `新对局粗剪完成：${manifest.map_name}（${manifest.clips.length} 段素材）`,
           );
+        },
+        onRoughCutStatus: (job) => {
+          useAppStore.getState().handleRoughCutStatus(job);
         },
         onManualMark: () => {
           const store = useAppStore.getState();
@@ -155,8 +168,17 @@ export function App() {
         onPluginQr: (qr) => {
           useAppStore.getState().handlePluginQr(qr);
         },
+        onUpdateAvailable: (result) => {
+          useAppStore.getState().handleUpdateAvailable(result);
+        },
+        onUpdateProgress: (progress) => {
+          useAppStore.getState().handleUpdateProgress(progress);
+        },
+        onPubgReplayAlert: (result) => {
+          useAppStore.getState().handlePubgReplayAlert(result);
+        },
         onCloseConfirmNeeded: (evt) => {
-          useAppStore.getState().setCloseConfirmOpen(true, evt.active_count);
+          useAppStore.getState().setCloseConfirmOpen(true, evt);
         },
         onWarning: (message) => {
           useAppStore.getState().pushToast('warning', message);
@@ -262,6 +284,7 @@ export function App() {
       exportJob !== null ||
       uploadModalOpen ||
       closeConfirmOpen ||
+      pubgReplayModalOpen ||
       !activeClip
     ) {
       return;
@@ -297,6 +320,7 @@ export function App() {
     exportJob,
     uploadModalOpen,
     closeConfirmOpen,
+    pubgReplayModalOpen,
     activeClip,
     handleTogglePlay,
   ]);
@@ -408,15 +432,74 @@ export function App() {
     setMuted(!muted);
   }, [muted, setMuted]);
 
-  const handleConfirmForceExit = useCallback(async () => {
+  const closeReason: 'exit' | 'update' =
+    closeConfirmPayload?.reason === 'update' ? 'update' : 'exit';
+  const isUpdateConfirm = closeReason === 'update';
+
+  const activeWorkloads = useMemo(() => {
+    const items: Array<{ key: string; label: string; detail: string }> = [];
+    const payload = closeConfirmPayload;
+    const uploadsCount =
+      typeof payload?.active_uploads === 'number'
+        ? payload.active_uploads
+        : !payload?.is_recording &&
+            !payload?.active_rough_cuts &&
+            !payload?.active_export &&
+            closeConfirmActiveCount > 0
+          ? closeConfirmActiveCount
+          : 0;
+
+    if (uploadsCount > 0) {
+      items.push({
+        key: 'uploads',
+        label: '后台上传',
+        detail: `${uploadsCount} 个视频正在上传中（已导出的本地成片不会被删除）`,
+      });
+    }
+    if (payload?.is_recording) {
+      items.push({
+        key: 'recording',
+        label: '正在录屏',
+        detail: 'OBS 正在录制，确认后将先优雅停录并保留当前缓存原片',
+      });
+    }
+    if (payload?.active_rough_cuts) {
+      items.push({
+        key: 'rough_cuts',
+        label: '正在粗剪',
+        detail: '后台正在执行对局无损粗剪，中断后可在下次启动时一键重试',
+      });
+    }
+    if (payload?.active_export) {
+      items.push({
+        key: 'export',
+        label: '正在合成导出',
+        detail: 'FFmpeg 正在导出 MP4 成片，确认后将取消当前导出任务',
+      });
+    }
+
+    return items;
+  }, [closeConfirmPayload, closeConfirmActiveCount]);
+
+  const handleConfirmAppExit = useCallback(async () => {
     if (forceExiting) return;
     setForceExiting(true);
     try {
-      await confirmForceExit();
+      await confirmAppExit(closeReason);
     } catch {
       setForceExiting(false);
     }
-  }, [forceExiting, confirmForceExit]);
+  }, [forceExiting, confirmAppExit, closeReason]);
+
+  const handleRecheckPubgReplay = useCallback(async () => {
+    if (recheckingReplay) return;
+    setRecheckingReplay(true);
+    try {
+      await Promise.resolve(checkPubgReplay(false));
+    } finally {
+      setRecheckingReplay(false);
+    }
+  }, [recheckingReplay, checkPubgReplay]);
 
   const hotkey = config?.manual_hotkey?.trim() || 'F8';
   const isRecording = obsState.state === 'recording';
@@ -429,8 +512,36 @@ export function App() {
         <LeftRail />
 
         <main className="flex-1 min-w-0 flex flex-col overflow-hidden bg-[#0F1116]">
+          {pubgReplayCheck?.status === 'disabled_while_running' && (
+            <div
+              data-testid="pubg-replay-warning-banner"
+              role="status"
+              className="shrink-0 flex items-center justify-between gap-3 px-4 py-1.5 bg-[#F59E0B]/12 border-b border-[#F59E0B]/30 text-amber-200 text-xs"
+            >
+              <span className="min-w-0 truncate leading-relaxed">
+                ⚠️ 检测到 PUBG 正在运行且回放录制已关闭，请在游戏内开启：
+                <strong className="font-semibold text-amber-100">
+                  设置 → 游戏玩法 → 功能 → 回放
+                </strong>
+              </span>
+              <button
+                type="button"
+                disabled={recheckingReplay}
+                onClick={() => void handleRecheckPubgReplay()}
+                className="shrink-0 inline-flex items-center gap-1 rounded-md border border-[#F59E0B]/45 bg-[#F59E0B]/18 hover:bg-[#F59E0B]/30 px-2.5 py-0.5 text-[11px] font-semibold text-amber-100 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {recheckingReplay && (
+                  <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                )}
+                重新检查
+              </button>
+            </div>
+          )}
+
           {activeNav === 'library' && (
             <>
+              <RoughCutQueuePanel />
+
               {!initialized && loading ? (
                 <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-400">
                   <Loader2 className="w-7 h-7 text-[#F5A623] animate-spin" aria-hidden="true" />
@@ -589,8 +700,9 @@ export function App() {
       <SettingsModal isOpen={settingsOpen} onClose={() => setSettingsOpen(false)} />
       <ExportProgressModal />
       <UploadModal />
+      <PubgReplayAlertModal />
 
-      {/* Window close guard modal when background uploads are active */}
+      {/* Exit / Update confirmation guard modal when any background workload is active */}
       {closeConfirmOpen && (
         <div
           className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 backdrop-blur-sm p-4"
@@ -609,7 +721,7 @@ export function App() {
                   id="close-confirm-modal-title"
                   className="text-sm font-semibold tracking-wide text-slate-100 truncate"
                 >
-                  仍有视频正在上传
+                  {isUpdateConfirm ? '更新前确认' : '退出确认'}
                 </h2>
               </div>
 
@@ -625,10 +737,38 @@ export function App() {
               )}
             </div>
 
-            <div className="px-5 py-4">
+            <div className="px-5 py-4 space-y-3">
               <p className="text-xs leading-relaxed text-slate-300">
-                {`当前有 ${Math.max(1, closeConfirmActiveCount)} 个上传任务正在后台运行。确定取消上传并退出吗？（已导出的本地成片不会被删除）`}
+                {isUpdateConfirm
+                  ? '新版本已准备就绪，但当前仍有以下任务正在运行。确认停止这些任务并立即更新重启吗？'
+                  : '当前仍有以下任务正在运行。确认停止这些任务并退出 PUBGAutoRec 吗？'}
               </p>
+
+              {activeWorkloads.length > 0 ? (
+                <ul className="space-y-2">
+                  {activeWorkloads.map((item) => (
+                    <li
+                      key={item.key}
+                      className="rounded-lg border border-white/8 bg-[#181B23] px-3 py-2 text-xs"
+                    >
+                      <div className="flex items-center gap-2 font-semibold text-amber-200">
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full bg-[#F5A623] shrink-0"
+                        />
+                        <span>{item.label}</span>
+                      </div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-slate-400">
+                        {item.detail}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  当前仍有后台任务正在运行，确认中断并继续吗？
+                </p>
+              )}
             </div>
 
             <div className="flex items-center justify-end gap-2.5 border-t border-white/8 bg-[#0F1116]/60 px-5 py-3.5">
@@ -638,18 +778,18 @@ export function App() {
                 onClick={() => setCloseConfirmOpen(false)}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-[#181B23] px-3.5 py-1.5 text-xs font-medium text-slate-200 hover:border-white/20 hover:bg-[#1E222D] disabled:opacity-50 transition-colors cursor-pointer"
               >
-                继续上传
+                {isUpdateConfirm ? '稍后更新' : '继续运行'}
               </button>
               <button
                 type="button"
                 disabled={forceExiting}
-                onClick={() => void handleConfirmForceExit()}
+                onClick={() => void handleConfirmAppExit()}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-[#EF4444]/40 bg-[#EF4444]/15 px-3.5 py-1.5 text-xs font-semibold text-red-300 hover:bg-[#EF4444] hover:text-white disabled:opacity-60 transition-colors cursor-pointer"
               >
                 {forceExiting && (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 )}
-                取消上传并退出
+                {isUpdateConfirm ? '停止任务并更新重启' : '停止任务并退出'}
               </button>
             </div>
           </div>

@@ -4,9 +4,14 @@ import {
   AlertCircle,
   AlertTriangle,
   Check,
+  CheckCircle2,
+  Download,
+  ExternalLink,
   FolderOpen,
+  Globe,
   HardDrive,
   Image as ImageIcon,
+  Info,
   Keyboard,
   Loader2,
   LogIn,
@@ -22,6 +27,7 @@ import {
   Stamp,
   Type,
   Video,
+  Volume2,
   X,
 } from 'lucide-react';
 import { ipc, joinPath, toAssetUrl } from '@/lib/ipc';
@@ -31,10 +37,16 @@ import type {
   CaptureMode,
   EventWindow,
   EventWindowsConfig,
+  ExportAudioMode,
   FieldSchema,
+  MirrorPreset,
+  ObsAudioDevice,
   PluginCategory,
   PluginManifest,
+  PubgReplayCheckStatus,
   RecordResolution,
+  UpdaterConfig,
+  UpdateSource,
   WatermarkConfig,
   WatermarkMode,
   WatermarkPosition,
@@ -45,7 +57,13 @@ export interface SettingsModalProps {
   onClose: () => void;
 }
 
-type SettingsTab = 'storage' | 'events' | 'recording' | 'watermark' | 'plugins';
+type SettingsTab =
+  | 'storage'
+  | 'events'
+  | 'recording'
+  | 'watermark'
+  | 'plugins'
+  | 'about';
 type EventWindowKey = keyof EventWindowsConfig;
 
 const TABS: Array<{ id: SettingsTab; label: string; icon: typeof HardDrive }> = [
@@ -54,6 +72,7 @@ const TABS: Array<{ id: SettingsTab; label: string; icon: typeof HardDrive }> = 
   { id: 'recording', label: '录制与热键', icon: Video },
   { id: 'watermark', label: '自定义水印', icon: Stamp },
   { id: 'plugins', label: '上传插件', icon: Puzzle },
+  { id: 'about', label: '关于', icon: Info },
 ];
 
 const EVENT_ROWS: Array<{
@@ -104,9 +123,38 @@ const WATERMARK_POSITIONS: Array<{
   { value: 'bottom_right', label: '右下' },
 ];
 
+const GITHUB_REPO_URL = 'https://github.com/Lord2333/PUBGAutoRec';
+
+const DEFAULT_UPDATER_CONFIG: UpdaterConfig = {
+  auto_check_on_startup: true,
+  include_prerelease: true,
+  source: 'github',
+  mirror_preset: 'gh_proxy',
+  custom_mirror_url: '',
+};
+
+const EXPORT_AUDIO_MODES: Array<{ value: ExportAudioMode; label: string }> = [
+  { value: 'all', label: '保留全部声音' },
+  { value: 'exclude_mic', label: '剔除麦克风' },
+  { value: 'game_only', label: '纯游戏原声' },
+  { value: 'mute', label: '静音' },
+];
+
+const MIRROR_PRESETS: Array<{ value: MirrorPreset; label: string }> = [
+  { value: 'gh_proxy', label: 'gh-proxy.com' },
+  { value: 'ghfast', label: 'ghfast.top' },
+  { value: 'custom', label: '自定义前缀' },
+];
+
 function cloneConfig(cfg: AppConfig): AppConfig {
   return {
     ...cfg,
+    close_to_tray: cfg.close_to_tray ?? true,
+    auto_enable_pubg_replay: cfg.auto_enable_pubg_replay ?? true,
+    desktop_audio_device_id: cfg.desktop_audio_device_id || 'default',
+    mic_audio_device_id: cfg.mic_audio_device_id || 'default',
+    capture_pubg_audio_track: cfg.capture_pubg_audio_track ?? false,
+    default_export_audio_mode: cfg.default_export_audio_mode ?? 'all',
     event_windows: {
       knockout: { ...cfg.event_windows.knockout },
       kill: { ...cfg.event_windows.kill },
@@ -119,7 +167,195 @@ function cloneConfig(cfg: AppConfig): AppConfig {
       ephemeral_auth_on_exit: cfg.plugins?.ephemeral_auth_on_exit ?? false,
       last_plugin_id: cfg.plugins?.last_plugin_id ?? null,
     },
+    updater: {
+      auto_check_on_startup:
+        cfg.updater?.auto_check_on_startup ?? DEFAULT_UPDATER_CONFIG.auto_check_on_startup,
+      include_prerelease:
+        cfg.updater?.include_prerelease ?? DEFAULT_UPDATER_CONFIG.include_prerelease,
+      source: cfg.updater?.source ?? DEFAULT_UPDATER_CONFIG.source,
+      mirror_preset: cfg.updater?.mirror_preset ?? DEFAULT_UPDATER_CONFIG.mirror_preset,
+      custom_mirror_url:
+        cfg.updater?.custom_mirror_url ?? DEFAULT_UPDATER_CONFIG.custom_mirror_url,
+    },
   };
+}
+
+function sanitizeConfig(draft: AppConfig): AppConfig {
+  return {
+    ...draft,
+    cache_dir: draft.cache_dir.trim() || './cache',
+    clips_dir: draft.clips_dir.trim() || './clips',
+    export_dir: draft.export_dir.trim() || './exports',
+    pubg_demos_dir: draft.pubg_demos_dir?.trim() || null,
+    player_nickname_override: draft.player_nickname_override?.trim() || null,
+    manual_hotkey: draft.manual_hotkey.trim() || 'F8',
+    close_to_tray: Boolean(draft.close_to_tray),
+    auto_enable_pubg_replay: Boolean(draft.auto_enable_pubg_replay),
+    desktop_audio_device_id: draft.desktop_audio_device_id?.trim() || 'default',
+    mic_audio_device_id: draft.mic_audio_device_id?.trim() || 'default',
+    capture_pubg_audio_track: Boolean(draft.capture_pubg_audio_track),
+    default_export_audio_mode: draft.default_export_audio_mode ?? 'all',
+    watermark: {
+      ...draft.watermark,
+      font_path: draft.watermark.font_path?.trim() || null,
+      image_path: draft.watermark.image_path?.trim() || null,
+    },
+    plugins: {
+      ephemeral_auth_on_exit: Boolean(draft.plugins?.ephemeral_auth_on_exit),
+      last_plugin_id: draft.plugins?.last_plugin_id ?? null,
+    },
+    updater: {
+      auto_check_on_startup: Boolean(
+        draft.updater?.auto_check_on_startup ?? DEFAULT_UPDATER_CONFIG.auto_check_on_startup,
+      ),
+      include_prerelease: Boolean(
+        draft.updater?.include_prerelease ?? DEFAULT_UPDATER_CONFIG.include_prerelease,
+      ),
+      source: draft.updater?.source ?? DEFAULT_UPDATER_CONFIG.source,
+      mirror_preset: draft.updater?.mirror_preset ?? DEFAULT_UPDATER_CONFIG.mirror_preset,
+      custom_mirror_url: draft.updater?.custom_mirror_url?.trim() ?? '',
+    },
+  };
+}
+
+function validateCustomMirrorUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return '自定义镜像前缀不能为空';
+  }
+  if (/\s/.test(trimmed)) {
+    return '自定义镜像前缀不能包含空白字符';
+  }
+  if (!trimmed.startsWith('https://')) {
+    return '自定义镜像前缀必须以 https:// 开头';
+  }
+  const rest = trimmed.slice('https://'.length).replace(/\/+$/, '');
+  if (!rest || rest.startsWith('/')) {
+    return '自定义镜像前缀缺少有效主机名';
+  }
+  const host = rest.split('/')[0];
+  if (!host) {
+    return '自定义镜像前缀缺少有效主机名';
+  }
+  return null;
+}
+
+function validateUpdaterMirror(cfg: AppConfig): string | null {
+  if (cfg.updater.source === 'mirror' && cfg.updater.mirror_preset === 'custom') {
+    return validateCustomMirrorUrl(cfg.updater.custom_mirror_url);
+  }
+  return null;
+}
+
+function buildAudioDeviceOptions(
+  devices: ObsAudioDevice[],
+  currentId: string,
+): ObsAudioDevice[] {
+  const result: ObsAudioDevice[] = [];
+  const seen = new Set<string>();
+
+  if (!devices.some((d) => d.id === 'default')) {
+    result.push({ id: 'default', name: '默认设备 (跟随系统)' });
+    seen.add('default');
+  }
+
+  for (const dev of devices) {
+    if (!dev.id || seen.has(dev.id)) continue;
+    seen.add(dev.id);
+    result.push(dev);
+  }
+
+  const normalizedCurrent = currentId?.trim() || 'default';
+  if (!seen.has(normalizedCurrent)) {
+    result.push({
+      id: normalizedCurrent,
+      name: `已保存设备 (${normalizedCurrent})`,
+    });
+  }
+
+  return result;
+}
+
+function getReplayStatusMeta(status: PubgReplayCheckStatus | null | undefined): {
+  label: string;
+  className: string;
+} {
+  switch (status) {
+    case 'enabled':
+      return {
+        label: '已开启',
+        className: 'bg-[#22C55E]/15 text-[#22C55E] border-[#22C55E]/30',
+      };
+    case 'auto_enabled':
+      return {
+        label: '已自动开启',
+        className: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
+      };
+    case 'disabled_while_running':
+      return {
+        label: '运行中未开启',
+        className: 'bg-[#F5A623]/15 text-[#F5A623] border-[#F5A623]/30',
+      };
+    case 'disabled':
+      return {
+        label: '已关闭',
+        className: 'bg-red-500/15 text-red-300 border-red-500/30',
+      };
+    case 'not_configured':
+      return {
+        label: '未配置',
+        className: 'bg-amber-500/15 text-amber-300 border-amber-500/30',
+      };
+    case 'file_not_found':
+      return {
+        label: '未找到游戏配置',
+        className: 'bg-white/8 text-slate-400 border-white/12',
+      };
+    case 'error':
+      return {
+        label: '检查失败',
+        className: 'bg-red-500/15 text-red-300 border-red-500/30',
+      };
+    default:
+      return {
+        label: '未检查',
+        className: 'bg-white/8 text-slate-400 border-white/12',
+      };
+  }
+}
+
+function formatBytesMb(bytes: number | null | undefined): string {
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) {
+    return '—';
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatPublishedAt(iso: string | null | undefined): string {
+  if (!iso || !iso.trim()) return '—';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  const hh = String(date.getHours()).padStart(2, '0');
+  const mm = String(date.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d} ${hh}:${mm}`;
+}
+
+function getUpdateStageLabel(stage: string | null | undefined): string {
+  switch (stage) {
+    case 'downloading':
+      return '正在下载新版本...';
+    case 'verifying':
+      return '正在校验 SHA-256...';
+    case 'ready':
+      return '校验通过，准备重启更新...';
+    case 'cancelled':
+      return '已取消下载';
+    default:
+      return stage || '正在下载更新...';
+  }
 }
 
 function getPluginCategoryMeta(category: PluginCategory): {
@@ -384,6 +620,18 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const cancelPluginLogin = useAppStore((s) => s.cancelPluginLogin);
   const logoutPlugin = useAppStore((s) => s.logoutPlugin);
   const openFolder = useAppStore((s) => s.openFolder);
+  const obsState = useAppStore((s) => s.obsState);
+  const obsAudioDevices = useAppStore((s) => s.obsAudioDevices);
+  const refreshObsAudioDevices = useAppStore((s) => s.refreshObsAudioDevices);
+  const pubgReplayCheck = useAppStore((s) => s.pubgReplayCheck);
+  const checkPubgReplay = useAppStore((s) => s.checkPubgReplay);
+  const availableUpdate = useAppStore((s) => s.availableUpdate);
+  const updateProgress = useAppStore((s) => s.updateProgress);
+  const updateDownloading = useAppStore((s) => s.updateDownloading);
+  const updateChecking = useAppStore((s) => s.updateChecking);
+  const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const startUpdateDownload = useAppStore((s) => s.startUpdateDownload);
+  const cancelUpdateDownload = useAppStore((s) => s.cancelUpdateDownload);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('storage');
   const [draft, setDraft] = useState<AppConfig | null>(() =>
@@ -394,6 +642,12 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const [copyingImage, setCopyingImage] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  // Recording & About tab UI state
+  const [refreshingAudioDevices, setRefreshingAudioDevices] = useState(false);
+  const [checkingReplay, setCheckingReplay] = useState(false);
+  const [localCheckingUpdate, setLocalCheckingUpdate] = useState(false);
+  const [preparingUpdateDownload, setPreparingUpdateDownload] = useState(false);
 
   // Plugin tab UI state
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
@@ -414,6 +668,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
 
   const activeQrPluginId = activeQr?.plugin_id ?? null;
   const activeQrContent = activeQr?.qr_content ?? null;
+  const obsConnected = obsState.state === 'idle' || obsState.state === 'recording';
 
   useEffect(() => {
     loggingInRef.current = loggingInPluginId;
@@ -435,8 +690,17 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
       setLoggingOutPluginId(null);
       setLoginError(null);
       setQrPreview(null);
+      setRefreshingAudioDevices(false);
+      setCheckingReplay(false);
+      setLocalCheckingUpdate(false);
+      setPreparingUpdateDownload(false);
     }
   }, [isOpen, config, cancelPluginLogin]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'recording' || !obsConnected) return;
+    void refreshObsAudioDevices();
+  }, [isOpen, activeTab, obsConnected, refreshObsAudioDevices]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'plugins') return;
@@ -491,9 +755,10 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape' && !saving) {
-        onClose();
-      }
+      if (e.key !== 'Escape' || saving) return;
+      const { closeConfirmOpen, pubgReplayModalOpen } = useAppStore.getState();
+      if (closeConfirmOpen || pubgReplayModalOpen) return;
+      onClose();
     };
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
@@ -538,6 +803,16 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
       ...prev,
       watermark: {
         ...prev.watermark,
+        ...patch,
+      },
+    }));
+  };
+
+  const updateUpdater = (patch: Partial<UpdaterConfig>) => {
+    updateDraft((prev) => ({
+      ...prev,
+      updater: {
+        ...(prev.updater ?? DEFAULT_UPDATER_CONFIG),
         ...patch,
       },
     }));
@@ -726,28 +1001,84 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     }
   };
 
-  const handleSave = async () => {
-    setSaving(true);
+  const handleRefreshAudioDevices = async () => {
+    setRefreshingAudioDevices(true);
+    try {
+      await refreshObsAudioDevices();
+    } finally {
+      setRefreshingAudioDevices(false);
+    }
+  };
+
+  const handleCheckReplay = async () => {
+    setCheckingReplay(true);
     setErrorMsg(null);
     try {
-      const sanitized: AppConfig = {
-        ...activeDraft,
-        cache_dir: activeDraft.cache_dir.trim() || './cache',
-        clips_dir: activeDraft.clips_dir.trim() || './clips',
-        export_dir: activeDraft.export_dir.trim() || './exports',
-        pubg_demos_dir: activeDraft.pubg_demos_dir?.trim() || null,
-        player_nickname_override: activeDraft.player_nickname_override?.trim() || null,
-        manual_hotkey: activeDraft.manual_hotkey.trim() || 'F8',
-        watermark: {
-          ...activeDraft.watermark,
-          font_path: activeDraft.watermark.font_path?.trim() || null,
-          image_path: activeDraft.watermark.image_path?.trim() || null,
-        },
-        plugins: {
-          ephemeral_auth_on_exit: Boolean(activeDraft.plugins?.ephemeral_auth_on_exit),
-          last_plugin_id: activeDraft.plugins?.last_plugin_id ?? null,
-        },
-      };
+      await checkPubgReplay(true, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '检查 PUBG 回放配置失败');
+    } finally {
+      setCheckingReplay(false);
+    }
+  };
+
+  const handleCheckForUpdates = async () => {
+    setErrorMsg(null);
+    const sanitized = sanitizeConfig(activeDraft);
+    const mirrorErr = validateUpdaterMirror(sanitized);
+    if (mirrorErr) {
+      setErrorMsg(mirrorErr);
+      return;
+    }
+
+    setLocalCheckingUpdate(true);
+    try {
+      const baseline = sanitizeConfig(cloneConfig(config));
+      if (JSON.stringify(sanitized) !== JSON.stringify(baseline)) {
+        await saveConfig(sanitized);
+      }
+      await checkForUpdates();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '检查更新失败，请稍后重试');
+    } finally {
+      setLocalCheckingUpdate(false);
+    }
+  };
+
+  const handleStartUpdateDownload = async () => {
+    setErrorMsg(null);
+    const sanitized = sanitizeConfig(activeDraft);
+    const mirrorErr = validateUpdaterMirror(sanitized);
+    if (mirrorErr) {
+      setErrorMsg(mirrorErr);
+      return;
+    }
+
+    setPreparingUpdateDownload(true);
+    try {
+      const baseline = sanitizeConfig(cloneConfig(config));
+      if (JSON.stringify(sanitized) !== JSON.stringify(baseline)) {
+        await saveConfig(sanitized);
+      }
+      await startUpdateDownload();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '启动更新下载失败，请稍后重试');
+    } finally {
+      setPreparingUpdateDownload(false);
+    }
+  };
+
+  const handleSave = async () => {
+    setErrorMsg(null);
+    const sanitized = sanitizeConfig(activeDraft);
+    const mirrorErr = validateUpdaterMirror(sanitized);
+    if (mirrorErr) {
+      setErrorMsg(mirrorErr);
+      return;
+    }
+
+    setSaving(true);
+    try {
       await saveConfig(sanitized);
       onClose();
     } catch (err) {
@@ -776,8 +1107,20 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     }
   })();
 
-  const displayVersion = appDisplayVersion || 'alpha0.2';
-  const semver = appSemver || '0.2.0-alpha.2';
+  const displayVersion = appDisplayVersion || 'alpha0.3';
+  const semver = appSemver || '0.3.0-alpha.3';
+  const desktopAudioOptions = buildAudioDeviceOptions(
+    obsAudioDevices?.desktop ?? [],
+    activeDraft.desktop_audio_device_id,
+  );
+  const micAudioOptions = buildAudioDeviceOptions(
+    obsAudioDevices?.mic ?? [],
+    activeDraft.mic_audio_device_id,
+  );
+  const replayStatusMeta = getReplayStatusMeta(pubgReplayCheck?.status);
+  const updaterDraft = activeDraft.updater ?? DEFAULT_UPDATER_CONFIG;
+  const isCheckingUpdates = updateChecking || localCheckingUpdate;
+  const hasUpdateAvailable = Boolean(availableUpdate?.has_update);
 
   return (
     <div
@@ -816,7 +1159,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
           </button>
         </div>
 
-        {/* 5-Tab Bar */}
+        {/* 6-Tab Bar */}
         <div
           role="tablist"
           aria-label="设置分类"
@@ -840,6 +1183,14 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
               >
                 <Icon className="h-4 w-4" />
                 <span>{tab.label}</span>
+                {tab.id === 'about' && hasUpdateAvailable && (
+                  <span
+                    data-testid="settings-about-update-dot"
+                    title="发现新版本"
+                    aria-hidden="true"
+                    className="h-2 w-2 rounded-full bg-[#EF4444] shrink-0"
+                  />
+                )}
                 {active && (
                   <span className="absolute inset-x-0 bottom-0 h-0.5 bg-[#F5A623] rounded-full" />
                 )}
@@ -1193,18 +1544,23 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
 
                 <div className="space-y-2">
                   <div className="text-xs font-medium text-slate-300">捕获模式</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                     {(
                       [
                         {
                           value: 'game' as CaptureMode,
-                          title: '游戏捕获 (防切屏泄密)',
-                          desc: '仅锁定 TslGame.exe 渲染画面，Alt-Tab 切出不会录到桌面隐私',
+                          title: '游戏窗口',
+                          desc: '仅锁定 TslGame.exe 窗口画面，Alt-Tab 切出防桌面隐私泄密',
+                        },
+                        {
+                          value: 'game_fullscreen' as CaptureMode,
+                          title: '全屏游戏',
+                          desc: '捕获任意全屏独占游戏画面，适配全屏独占渲染模式',
                         },
                         {
                           value: 'display' as CaptureMode,
-                          title: '显示器捕获 (黑屏兜底)',
-                          desc: '捕获主显示器全屏画面，遇到游戏捕获黑屏时切换此模式',
+                          title: '显示器捕获',
+                          desc: '捕获主显示器全屏画面，遇到游戏捕获黑屏时即时热切换兜底',
                         },
                       ] as const
                     ).map((opt) => {
@@ -1288,16 +1644,217 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                     })}
                   </div>
                 </div>
+              </section>
+
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Volume2 className="h-4 w-4 text-[#F5A623]" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">音频设备与多音轨</h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        独立指定虚拟声卡与麦克风，录制多音轨便于导出时按需剔除麦声或开黑语音
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshAudioDevices()}
+                    disabled={refreshingAudioDevices}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingAudioDevices ? 'animate-spin' : ''}`}
+                    />
+                    <span>{refreshingAudioDevices ? '刷新中...' : '刷新设备'}</span>
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="cfg-desktop-audio-device"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      电脑音频设备
+                    </label>
+                    <select
+                      id="cfg-desktop-audio-device"
+                      value={activeDraft.desktop_audio_device_id || 'default'}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          desktop_audio_device_id: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                    >
+                      {desktopAudioOptions.map((dev) => (
+                        <option key={dev.id} value={dev.id}>
+                          {dev.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="cfg-mic-audio-device"
+                      className="block text-xs font-medium text-slate-300"
+                    >
+                      麦克风设备
+                    </label>
+                    <select
+                      id="cfg-mic-audio-device"
+                      value={activeDraft.mic_audio_device_id || 'default'}
+                      onChange={(e) =>
+                        updateDraft((prev) => ({
+                          ...prev,
+                          mic_audio_device_id: e.target.value,
+                        }))
+                      }
+                      className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                    >
+                      {micAudioOptions.map((dev) => (
+                        <option key={dev.id} value={dev.id}>
+                          {dev.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {!obsConnected && (
+                  <p className="text-[11px] text-slate-500">
+                    当前 OBS 未连接，连接 OBS 后将自动枚举本机物理/虚拟声卡并支持即时切换生效
+                  </p>
+                )}
 
                 <ToggleRow
                   id="cfg-record-mic"
                   label="录制麦克风"
-                  description="将默认麦克风与系统桌面音频（含队友语音）混音至 Track 1，确保剪辑预览稳定出声"
+                  description="同时写入 Track 1 全混音、Track 2 纯电脑音频与 Track 3 纯麦克风，导出时可随时选择剔除麦克风"
                   checked={activeDraft.record_mic}
                   onChange={(checked) =>
                     updateDraft((prev) => ({ ...prev, record_mic: checked }))
                   }
                 />
+
+                <ToggleRow
+                  id="cfg-capture-pubg-audio-track"
+                  label="录制纯 PUBG 游戏音轨 (Track 4)"
+                  description="仅建议 Win11 24H2+ 开启，可彻底剔除 KOOK/YY 开黑语音"
+                  checked={activeDraft.capture_pubg_audio_track}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({
+                      ...prev,
+                      capture_pubg_audio_track: checked,
+                    }))
+                  }
+                />
+
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="cfg-default-export-audio-mode"
+                    className="block text-xs font-medium text-slate-300"
+                  >
+                    默认导出音轨模式
+                  </label>
+                  <select
+                    id="cfg-default-export-audio-mode"
+                    value={activeDraft.default_export_audio_mode}
+                    onChange={(e) =>
+                      updateDraft((prev) => ({
+                        ...prev,
+                        default_export_audio_mode: e.target.value as ExportAudioMode,
+                      }))
+                    }
+                    className="w-full sm:w-72 rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                  >
+                    {EXPORT_AUDIO_MODES.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500">
+                    单局导出与合集导出默认遵循此模式，导出前仍可临时切换（老版本单音轨素材将自动回退全混音）
+                  </p>
+                </div>
+              </section>
+
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3">
+                <h3 className="text-sm font-semibold text-white">后台驻留与 PUBG 回放自检</h3>
+
+                <ToggleRow
+                  id="cfg-close-to-tray"
+                  label="点击关闭按钮最小化到系统托盘"
+                  description="开启后点击窗口右上角 × 将隐藏到托盘继续录屏、粗剪与上传；可在托盘右键菜单选择「退出」"
+                  checked={activeDraft.close_to_tray}
+                  onChange={(checked) =>
+                    updateDraft((prev) => ({ ...prev, close_to_tray: checked }))
+                  }
+                />
+
+                <div className="rounded-lg border border-white/8 bg-[#14171F]/70 p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label
+                      htmlFor="cfg-auto-enable-pubg-replay"
+                      className="flex items-center justify-between gap-4 flex-1 min-w-[240px] cursor-pointer"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-medium text-slate-100">
+                            启动时自动检查并开启 PUBG 回放 (Demo) 录制
+                          </span>
+                          <span
+                            data-testid="pubg-replay-status-badge"
+                            className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${replayStatusMeta.className}`}
+                          >
+                            {replayStatusMeta.label}
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-400 mt-0.5 leading-relaxed">
+                          仅在游戏未运行时外科手术式修改 bUseClientReplay=True，完整保留原画质、键位与只读属性
+                        </div>
+                      </div>
+                      <div className="relative inline-flex items-center shrink-0">
+                        <input
+                          id="cfg-auto-enable-pubg-replay"
+                          type="checkbox"
+                          checked={activeDraft.auto_enable_pubg_replay}
+                          onChange={(e) =>
+                            updateDraft((prev) => ({
+                              ...prev,
+                              auto_enable_pubg_replay: e.target.checked,
+                            }))
+                          }
+                          className="peer sr-only"
+                        />
+                        <span className="h-5 w-9 rounded-full bg-white/15 transition-colors peer-checked:bg-[#F5A623] peer-focus-visible:ring-2 peer-focus-visible:ring-[#F5A623]/70" />
+                        <span className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow transition-transform peer-checked:translate-x-4" />
+                      </div>
+                    </label>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleCheckReplay()}
+                      disabled={checkingReplay}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#181B23] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`h-3.5 w-3.5 ${checkingReplay ? 'animate-spin' : ''}`}
+                      />
+                      <span>{checkingReplay ? '检查中...' : '立即检查/开启'}</span>
+                    </button>
+                  </div>
+
+                  {pubgReplayCheck?.message && (
+                    <p className="text-xs text-slate-400 leading-relaxed border-t border-white/6 pt-2">
+                      {pubgReplayCheck.message}
+                    </p>
+                  )}
+                </div>
               </section>
 
               <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
@@ -1888,7 +2445,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                       PUBGAutoRec 本体保持零登录、纯离线。如需一键上传至 115 网盘、B 站、WebDAV /
                       OpenList 或使用抖音发布助手，请下载官方插件包{' '}
                       <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-[#F5A623]">
-                        PUBGAutoRec-plugins-alpha0.2-win-x64.zip
+                        {`PUBGAutoRec-plugins-${displayVersion}-win-x64.zip`}
                       </code>{' '}
                       并解压合并至程序根目录{' '}
                       <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-slate-200">
@@ -2138,6 +2695,332 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                   }
                 />
               </section>
+            </div>
+          )}
+
+          {/* Tab 6: 关于 */}
+          {activeTab === 'about' && (
+            <div className="space-y-4">
+              {/* App Header Card */}
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 flex flex-wrap items-center justify-between gap-4">
+                <div className="flex items-center gap-3.5 min-w-0">
+                  <div className="h-12 w-12 rounded-xl bg-[#F5A623]/15 border border-[#F5A623]/35 flex items-center justify-center text-xl font-bold text-[#F5A623] shrink-0">
+                    P
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-semibold text-white">PUBGAutoRec</h3>
+                      <span className="rounded-md border border-[#F5A623]/30 bg-[#F5A623]/12 px-2 py-0.5 text-xs font-mono text-[#F5A623]">
+                        {displayVersion} ({semver})
+                      </span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-1">
+                      Windows 便携式 PUBG 自动录屏、多音轨粗剪、精剪合集与外置上传工作台
+                    </p>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void ipc.openExternalUrl(GITHUB_REPO_URL)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-2 text-xs font-mono text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0"
+                >
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                  <span>{GITHUB_REPO_URL}</span>
+                </button>
+              </section>
+
+              {/* Update Source & Preferences */}
+              <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <Globe className="h-4 w-4 text-[#F5A623]" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">在线更新与加速镜像</h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        仅下载约 6–8 MB 独立主程序并严格校验 SHA-256，保留全部配置、插件与素材
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCheckForUpdates()}
+                    disabled={isCheckingUpdates || updateDownloading || preparingUpdateDownload}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#F5A623]/45 bg-[#F5A623]/12 px-3.5 py-1.5 text-xs font-semibold text-[#F5A623] hover:bg-[#F5A623]/20 transition-colors shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${isCheckingUpdates ? 'animate-spin' : ''}`}
+                    />
+                    <span>{isCheckingUpdates ? '检查中...' : '检查更新'}</span>
+                  </button>
+                </div>
+
+                {/* Source Selector */}
+                <div className="space-y-2">
+                  <div className="text-xs font-medium text-slate-300">更新源</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {(
+                      [
+                        {
+                          value: 'github' as UpdateSource,
+                          title: 'GitHub 官方',
+                          desc: '直连 GitHub Releases 拉取版本清单与独立主程序',
+                        },
+                        {
+                          value: 'mirror' as UpdateSource,
+                          title: '国内加速镜像',
+                          desc: '通过 HTTPS 加速镜像代理拉取 latest.json 与新版本 .exe',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const selected = updaterDraft.source === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          aria-pressed={selected}
+                          onClick={() => updateUpdater({ source: opt.value })}
+                          className={`text-left rounded-lg border p-3 transition-colors ${
+                            selected
+                              ? 'border-[#F5A623] bg-[#F5A623]/10'
+                              : 'border-white/8 bg-[#14171F]/70 hover:border-white/20'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span
+                              className={`text-sm font-medium ${
+                                selected ? 'text-[#F5A623]' : 'text-slate-100'
+                              }`}
+                            >
+                              {opt.title}
+                            </span>
+                            {selected && <Check className="h-4 w-4 text-[#F5A623] shrink-0" />}
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* Mirror Preset & Custom HTTPS URL */}
+                {updaterDraft.source === 'mirror' && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-lg border border-white/8 bg-[#14171F]/70 p-3.5">
+                    <div className="space-y-1.5">
+                      <label
+                        htmlFor="cfg-updater-mirror-preset"
+                        className="block text-xs font-medium text-slate-300"
+                      >
+                        镜像预设
+                      </label>
+                      <select
+                        id="cfg-updater-mirror-preset"
+                        value={updaterDraft.mirror_preset}
+                        onChange={(e) =>
+                          updateUpdater({ mirror_preset: e.target.value as MirrorPreset })
+                        }
+                        className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm text-slate-100 focus:border-[#F5A623] focus:outline-none"
+                      >
+                        {MIRROR_PRESETS.map((preset) => (
+                          <option key={preset.value} value={preset.value}>
+                            {preset.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {updaterDraft.mirror_preset === 'custom' && (
+                      <div className="space-y-1.5">
+                        <label
+                          htmlFor="cfg-updater-custom-mirror"
+                          className="block text-xs font-medium text-slate-300"
+                        >
+                          自定义 HTTPS 镜像前缀
+                        </label>
+                        <input
+                          id="cfg-updater-custom-mirror"
+                          type="url"
+                          value={updaterDraft.custom_mirror_url}
+                          placeholder="https://mirror.example.com/"
+                          onChange={(e) =>
+                            updateUpdater({ custom_mirror_url: e.target.value })
+                          }
+                          className="w-full rounded-lg border border-white/10 bg-[#0F1116] px-3 py-2 text-sm font-mono text-slate-100 placeholder:text-slate-500 focus:border-[#F5A623] focus:outline-none"
+                        />
+                        {updaterDraft.custom_mirror_url.trim().length > 0 &&
+                          validateCustomMirrorUrl(updaterDraft.custom_mirror_url) && (
+                            <p className="text-[11px] text-amber-400">
+                              {validateCustomMirrorUrl(updaterDraft.custom_mirror_url)}
+                            </p>
+                          )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <ToggleRow
+                  id="cfg-updater-auto-check"
+                  label="启动时静默检查更新"
+                  description="启动时后台静默检测新版本并在侧栏亮起红点；网吧离线或超时时静默忽略，绝不弹窗打扰"
+                  checked={updaterDraft.auto_check_on_startup}
+                  onChange={(checked) => updateUpdater({ auto_check_on_startup: checked })}
+                />
+
+                <ToggleRow
+                  id="cfg-updater-include-prerelease"
+                  label="接收测试版 (alpha/beta)"
+                  description="开启后同时检测预发布测试版，关闭后仅检查稳定正式版"
+                  checked={updaterDraft.include_prerelease}
+                  onChange={(checked) => updateUpdater({ include_prerelease: checked })}
+                />
+              </section>
+
+              {/* Update Result Card */}
+              {hasUpdateAvailable && availableUpdate ? (
+                <section
+                  data-testid="about-update-card"
+                  className="rounded-lg bg-[#181B23] border border-[#F5A623]/35 p-4 space-y-3.5"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="h-2.5 w-2.5 rounded-full bg-[#EF4444]" />
+                        <h4 className="text-sm font-semibold text-white">
+                          发现新版本{' '}
+                          <span className="font-mono text-[#F5A623]">
+                            {availableUpdate.latest_tag || availableUpdate.latest_version}
+                          </span>
+                          {availableUpdate.latest_tag &&
+                            availableUpdate.latest_version &&
+                            availableUpdate.latest_tag !== availableUpdate.latest_version && (
+                              <span className="ml-1.5 text-xs font-mono text-slate-400">
+                                ({availableUpdate.latest_version})
+                              </span>
+                            )}
+                        </h4>
+                        {availableUpdate.prerelease && (
+                          <span className="rounded-full border border-[#F5A623]/30 bg-[#F5A623]/12 px-2 py-0.5 text-[10px] font-medium text-[#F5A623]">
+                            测试版
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+                        <span>发布时间：{formatPublishedAt(availableUpdate.published_at)}</span>
+                        <span>安装包大小：{formatBytesMb(availableUpdate.size_bytes)}</span>
+                        {availableUpdate.source_used && (
+                          <span>来源：{availableUpdate.source_used}</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Changelog Notes */}
+                  <div className="rounded-lg border border-white/8 bg-[#0F1116] p-3 max-h-44 overflow-y-auto">
+                    <div className="text-[11px] font-medium text-slate-400 mb-1.5">更新说明</div>
+                    <p className="text-xs text-slate-200 whitespace-pre-wrap leading-relaxed">
+                      {availableUpdate.notes?.trim() || '暂无更新说明'}
+                    </p>
+                  </div>
+
+                  {/* Live Download Progress */}
+                  {(updateDownloading ||
+                    (updateProgress &&
+                      updateProgress.stage !== 'cancelled' &&
+                      updateProgress.percent > 0)) && (
+                    <div
+                      data-testid="about-update-progress"
+                      className="rounded-lg border border-[#F5A623]/25 bg-[#14171F] p-3 space-y-2"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <span className="text-slate-200 font-medium">
+                          {getUpdateStageLabel(updateProgress?.stage)}
+                        </span>
+                        <span className="font-mono tabular-nums text-[#F5A623]">
+                          {Math.round(
+                            Math.min(100, Math.max(0, updateProgress?.percent ?? 0)),
+                          )}
+                          %
+                          {updateProgress && updateProgress.total_bytes > 0
+                            ? ` (${formatBytesMb(updateProgress.downloaded_bytes)} / ${formatBytesMb(updateProgress.total_bytes)})`
+                            : updateProgress && updateProgress.downloaded_bytes > 0
+                              ? ` (${formatBytesMb(updateProgress.downloaded_bytes)})`
+                              : ''}
+                        </span>
+                      </div>
+                      <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[#F5A623] transition-all duration-150"
+                          style={{
+                            width: `${Math.min(100, Math.max(0, updateProgress?.percent ?? 0))}%`,
+                          }}
+                        />
+                      </div>
+                      {updateDownloading && (
+                        <div className="flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => void cancelUpdateDownload()}
+                            className="rounded-lg border border-white/12 bg-[#181B23] px-3 py-1 text-xs font-medium text-slate-300 hover:border-red-500/40 hover:text-red-300 transition-colors"
+                          >
+                            取消下载
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Update Actions */}
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    {availableUpdate.can_auto_apply ? (
+                      <button
+                        type="button"
+                        disabled={updateDownloading || preparingUpdateDownload}
+                        onClick={() => void handleStartUpdateDownload()}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] hover:bg-[#f6b13c] px-4 py-2 text-xs font-semibold text-[#0F1116] shadow-sm transition-colors disabled:opacity-50"
+                      >
+                        {updateDownloading || preparingUpdateDownload ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Download className="h-3.5 w-3.5" />
+                        )}
+                        <span>一键更新并重启</span>
+                      </button>
+                    ) : (
+                      <span className="text-xs text-slate-400">
+                        该版本暂不支持自动校验更新，请通过浏览器前往 Release 页手动下载
+                      </span>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={!availableUpdate.release_url}
+                      onClick={() => void ipc.openExternalUrl(availableUpdate.release_url)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors disabled:opacity-50"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>浏览器打开 Release 页</span>
+                    </button>
+                  </div>
+                </section>
+              ) : (
+                availableUpdate !== null &&
+                !availableUpdate.has_update && (
+                  <section
+                    data-testid="about-up-to-date"
+                    className="rounded-lg bg-[#181B23] border border-[#22C55E]/25 px-4 py-3 flex items-center justify-between gap-3"
+                  >
+                    <div className="flex items-center gap-2 text-xs text-[#22C55E] font-medium">
+                      <CheckCircle2 className="h-4 w-4 shrink-0" />
+                      <span>当前已是最新版本（{displayVersion}）</span>
+                    </div>
+                    {availableUpdate?.source_used && (
+                      <span className="text-[11px] text-slate-400">
+                        来源：{availableUpdate.source_used}
+                      </span>
+                    )}
+                  </section>
+                )
+              )}
             </div>
           )}
         </div>

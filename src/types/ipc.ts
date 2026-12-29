@@ -41,7 +41,21 @@ export interface WatermarkConfig {
   opacity: number;
 }
 
-export type CaptureMode = 'game' | 'display';
+export type CaptureMode = 'game' | 'game_fullscreen' | 'display';
+
+export type ExportAudioMode = 'all' | 'exclude_mic' | 'game_only' | 'mute';
+
+export type UpdateSource = 'github' | 'mirror';
+
+export type MirrorPreset = 'gh_proxy' | 'ghfast' | 'custom';
+
+export interface UpdaterConfig {
+  auto_check_on_startup: boolean;
+  include_prerelease: boolean;
+  source: UpdateSource;
+  mirror_preset: MirrorPreset;
+  custom_mirror_url: string;
+}
 
 export type RecordResolution = 'native_cap_1080p' | 'native';
 
@@ -71,9 +85,16 @@ export interface AppConfig {
   merge_gap_sec: number;
   default_export_pre_sec: number;
   default_export_post_sec: number;
+  close_to_tray: boolean;
+  auto_enable_pubg_replay: boolean;
+  desktop_audio_device_id: string;
+  mic_audio_device_id: string;
+  capture_pubg_audio_track: boolean;
+  default_export_audio_mode: ExportAudioMode;
   event_windows: EventWindowsConfig;
   watermark: WatermarkConfig;
   plugins: PluginsConfig;
+  updater: UpdaterConfig;
 }
 
 export interface ResolvedPaths {
@@ -113,6 +134,8 @@ export interface MatchClip {
   selected: boolean;
   favorite: boolean;
   events: ClipEvent[];
+  audio_track_count?: number;
+  audio_track_labels?: string[];
 }
 
 export interface MatchManifest {
@@ -162,6 +185,83 @@ export type ObsConnectionState =
   | { state: 'idle' }
   | { state: 'recording'; started_at_utc_ms: number };
 
+export interface ObsAudioDevice {
+  id: string;
+  name: string;
+}
+
+export interface ObsAudioDevices {
+  desktop: ObsAudioDevice[];
+  mic: ObsAudioDevice[];
+}
+
+export type RoughCutPhase =
+  | 'queued'
+  | 'waiting_file'
+  | 'parsing'
+  | 'cutting'
+  | 'completed'
+  | 'failed';
+
+export interface RoughCutJobRecord {
+  job_id: string;
+  label: string;
+  map_name: string;
+  phase: RoughCutPhase;
+  completed_clips: number;
+  total_clips: number;
+  message: string;
+  cache_path: string;
+  demo_dir: string | null;
+  rec_start_ms: number;
+  manual_marks_ms: number[];
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export type PubgReplayCheckStatus =
+  | 'enabled'
+  | 'auto_enabled'
+  | 'disabled_while_running'
+  | 'disabled'
+  | 'not_configured'
+  | 'file_not_found'
+  | 'error';
+
+export interface PubgReplayCheckResult {
+  status: PubgReplayCheckStatus;
+  ini_path: string;
+  was_readonly_restored: boolean;
+  message: string;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  has_update: boolean;
+  can_auto_apply: boolean;
+  latest_tag: string | null;
+  latest_version: string | null;
+  prerelease: boolean;
+  published_at: string | null;
+  notes: string;
+  release_url: string;
+  download_url: string | null;
+  sha256: string | null;
+  size_bytes: number | null;
+  source_used: string;
+}
+
+export interface UpdateProgressEvent {
+  downloaded_bytes: number;
+  total_bytes: number;
+  percent: number;
+  stage: string;
+}
+
+export interface PubgStatusEvent {
+  running: boolean;
+}
+
 export interface BootstrapState {
   app_display_version: string;
   app_semver: string;
@@ -172,6 +272,10 @@ export interface BootstrapState {
   montage_draft: MontageDraft;
   storage_stats: StorageStats;
   obs_state: ObsConnectionState;
+  pubg_running?: boolean;
+  rough_cut_jobs?: RoughCutJobRecord[];
+  pubg_replay_check?: PubgReplayCheckResult | null;
+  available_update?: UpdateCheckResult | null;
 }
 
 export interface ExportSegmentInput {
@@ -184,6 +288,7 @@ export interface ExportSegmentInput {
 export interface ExportRequest {
   label: string;
   segments: ExportSegmentInput[];
+  audio_mode?: ExportAudioMode;
 }
 
 export interface ExportStarted {
@@ -377,6 +482,11 @@ export interface PluginQrEvent {
 
 export interface CloseConfirmNeededEvent {
   active_count: number;
+  active_uploads?: number;
+  is_recording?: boolean;
+  active_rough_cuts?: boolean;
+  active_export?: boolean;
+  reason?: 'exit' | 'update' | string;
 }
 
 export interface UploadJobState {

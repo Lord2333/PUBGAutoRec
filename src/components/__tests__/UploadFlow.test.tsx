@@ -273,7 +273,7 @@ describe('UploadFlow', () => {
     rerender(<UploadModal />);
 
     expect(screen.getByTestId('upload-empty-plugins')).toBeInTheDocument();
-    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.2-win-x64\.zip/)).toBeInTheDocument();
+    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.3-win-x64\.zip/)).toBeInTheDocument();
     expect(screen.getByText(/docs\/PLUGIN_PROTOCOL\.md/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /打开插件目录/ }));

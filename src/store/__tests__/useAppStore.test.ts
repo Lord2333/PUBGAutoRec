@@ -6,6 +6,9 @@ import type {
   MatchClip,
   MatchManifest,
   PluginManifest,
+  PubgReplayCheckResult,
+  RoughCutJobRecord,
+  UpdateCheckResult,
 } from '@/types/ipc';
 
 const ipcMock = vi.hoisted(() => ({
@@ -35,6 +38,15 @@ const ipcMock = vi.hoisted(() => ({
   cancelUpload: vi.fn(),
   getExportMeta: vi.fn(),
   confirmExitCancelUploads: vi.fn(),
+  checkPubgStatus: vi.fn(),
+  checkPubgReplaySetting: vi.fn(),
+  listObsAudioDevices: vi.fn(),
+  retryRoughCut: vi.fn(),
+  dismissRoughCutJob: vi.fn(),
+  checkForUpdates: vi.fn(),
+  downloadAndApplyUpdate: vi.fn(),
+  cancelUpdateDownload: vi.fn(),
+  confirmAppExit: vi.fn(),
   openExternalUrl: vi.fn(),
   pickDirectory: vi.fn(),
   pickImageFile: vi.fn(),
@@ -76,6 +88,12 @@ function makeConfig(): AppConfig {
     merge_gap_sec: 25,
     default_export_pre_sec: 15,
     default_export_post_sec: 5,
+    close_to_tray: true,
+    auto_enable_pubg_replay: true,
+    desktop_audio_device_id: 'default',
+    mic_audio_device_id: 'default',
+    capture_pubg_audio_track: false,
+    default_export_audio_mode: 'all',
     event_windows: {
       knockout: { enabled: true, pre_sec: 30, post_sec: 10 },
       kill: { enabled: true, pre_sec: 30, post_sec: 10 },
@@ -100,6 +118,13 @@ function makeConfig(): AppConfig {
     plugins: {
       ephemeral_auth_on_exit: false,
       last_plugin_id: null,
+    },
+    updater: {
+      auto_check_on_startup: true,
+      include_prerelease: true,
+      source: 'github',
+      mirror_preset: 'gh_proxy',
+      custom_mirror_url: '',
     },
   };
 }
@@ -188,12 +213,55 @@ function makeMatch(overrides: Partial<MatchManifest> = {}): MatchManifest {
   };
 }
 
+function makeRoughCutJob(
+  overrides: Partial<RoughCutJobRecord> = {},
+): RoughCutJobRecord {
+  return {
+    job_id: 'rc_job_1',
+    label: 'Erangel 4K #3',
+    map_name: 'Erangel',
+    phase: 'queued',
+    completed_clips: 0,
+    total_clips: 5,
+    message: '排队等待粗剪',
+    cache_path: '/app/cache/raw_1.mp4',
+    demo_dir: '/demos/match.replay',
+    rec_start_ms: 1798460000000,
+    manual_marks_ms: [],
+    created_at_ms: 1798460100000,
+    updated_at_ms: 1798460100000,
+    ...overrides,
+  };
+}
+
+function makeUpdateResult(
+  overrides: Partial<UpdateCheckResult> = {},
+): UpdateCheckResult {
+  return {
+    current_version: '0.3.0-alpha.3',
+    has_update: true,
+    can_auto_apply: true,
+    latest_tag: 'alpha0.4',
+    latest_version: '0.4.0-alpha.4',
+    prerelease: true,
+    published_at: '2026-12-30T00:00:00Z',
+    notes: 'Fix stuff',
+    release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+    download_url:
+      'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+    sha256: 'a'.repeat(64),
+    size_bytes: 7_340_032,
+    source_used: 'github',
+    ...overrides,
+  };
+}
+
 function makeBootstrapState(
   overrides: Partial<BootstrapState> = {},
 ): BootstrapState {
   return {
-    app_display_version: 'alpha0.2',
-    app_semver: '0.2.0-alpha.2',
+    app_display_version: 'alpha0.3',
+    app_semver: '0.3.0-alpha.3',
     config: makeConfig(),
     paths: {
       app_root: '/app',
@@ -213,6 +281,10 @@ function makeBootstrapState(
       exports_bytes: 0,
     },
     obs_state: { state: 'idle' },
+    pubg_running: false,
+    rough_cut_jobs: [],
+    pubg_replay_check: null,
+    available_update: null,
     ...overrides,
   };
 }
@@ -226,6 +298,16 @@ describe('useAppStore', () => {
       montageDraft: { schema_version: 1, items: [] },
       storageStats: { cache_bytes: 0, clips_bytes: 0, exports_bytes: 0 },
       obsState: { state: 'disconnected' },
+      pubgRunning: false,
+      roughCutJobs: [],
+      pubgReplayCheck: null,
+      pubgReplayModalOpen: false,
+      availableUpdate: null,
+      updateProgress: null,
+      updateDownloading: false,
+      updateChecking: false,
+      obsAudioDevices: { desktop: [], mic: [] },
+      exportAudioMode: 'all',
       matches: [],
       exportedVideos: [],
       toasts: [],
@@ -239,6 +321,7 @@ describe('useAppStore', () => {
       activeQr: null,
       closeConfirmOpen: false,
       closeConfirmActiveCount: 0,
+      closeConfirmPayload: null,
     });
   });
 
@@ -276,7 +359,8 @@ describe('useAppStore', () => {
     const state = useAppStore.getState();
     expect(state.initialized).toBe(true);
     expect(state.loading).toBe(false);
-    expect(state.appDisplayVersion).toBe('alpha0.2');
+    expect(state.appDisplayVersion).toBe('alpha0.3');
+    expect(state.appSemver).toBe('0.3.0-alpha.3');
     expect(state.matches.map((m) => m.folder_name)).toEqual([
       newestMatch.folder_name,
       olderMatch.folder_name,
@@ -929,24 +1013,28 @@ describe('useAppStore', () => {
   });
 
   it('close_confirm_needed_event_sets_closeConfirmOpen_and_confirmForceExit_invokes_backend', async () => {
-    ipcMock.confirmExitCancelUploads.mockResolvedValueOnce(undefined);
+    ipcMock.confirmAppExit.mockResolvedValueOnce(undefined);
 
     useAppStore.getState().setCloseConfirmOpen(true, 2);
     expect(useAppStore.getState().closeConfirmOpen).toBe(true);
     expect(useAppStore.getState().closeConfirmActiveCount).toBe(2);
+    expect(useAppStore.getState().closeConfirmPayload?.active_count).toBe(2);
 
-    // Dismissing dialog resets count without calling backend
+    // Dismissing dialog resets count & payload without calling backend
     useAppStore.getState().setCloseConfirmOpen(false);
     expect(useAppStore.getState().closeConfirmOpen).toBe(false);
     expect(useAppStore.getState().closeConfirmActiveCount).toBe(0);
-    expect(ipcMock.confirmExitCancelUploads).not.toHaveBeenCalled();
+    expect(useAppStore.getState().closeConfirmPayload).toBeNull();
+    expect(ipcMock.confirmAppExit).not.toHaveBeenCalled();
 
-    // Confirming exit closes dialog and calls confirm_exit_cancel_uploads
+    // Confirming exit closes dialog and delegates to confirmAppExit('exit')
     useAppStore.getState().setCloseConfirmOpen(true, 1);
     await useAppStore.getState().confirmForceExit();
     expect(useAppStore.getState().closeConfirmOpen).toBe(false);
     expect(useAppStore.getState().closeConfirmActiveCount).toBe(0);
-    expect(ipcMock.confirmExitCancelUploads).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().closeConfirmPayload).toBeNull();
+    expect(ipcMock.confirmAppExit).toHaveBeenCalledTimes(1);
+    expect(ipcMock.confirmAppExit).toHaveBeenCalledWith('exit');
   });
 
   it('buffers_early_upload_finished_before_startUpload_resolves', async () => {
@@ -1458,5 +1546,313 @@ describe('useAppStore', () => {
 
     const onlyEmptyVars = renderUploadTemplate('{{map}}', null, 'fallback_clip.mp4');
     expect(onlyEmptyVars).toBe('fallback_clip');
+  });
+
+  it('hydrates alpha0.3 bootstrap fields, opens replay modal on auto_enabled/disabled_while_running, and upserts rough-cut queue jobs', async () => {
+    const autoEnabledReplay: PubgReplayCheckResult = {
+      status: 'auto_enabled',
+      ini_path: 'C:\\Users\\NetCafe\\AppData\\Local\\TslGame\\Saved\\Config\\WindowsNoEditor\\GameUserSettings.ini',
+      was_readonly_restored: true,
+      message: '已自动开启 PUBG 回放（Demo）录制并恢复只读属性',
+    };
+    const failedJob = makeRoughCutJob({
+      job_id: 'j1',
+      phase: 'failed',
+      completed_clips: 0,
+      total_clips: 5,
+      message: '上次粗剪中断，可点击重试',
+      updated_at_ms: 1798460100000,
+    });
+    const updateInfo = makeUpdateResult();
+    const cfg = {
+      ...makeConfig(),
+      default_export_audio_mode: 'exclude_mic' as const,
+    };
+
+    ipcMock.getBootstrapState.mockResolvedValueOnce(
+      makeBootstrapState({
+        config: cfg,
+        pubg_running: true,
+        pubg_replay_check: autoEnabledReplay,
+        rough_cut_jobs: [failedJob],
+        available_update: updateInfo,
+      }),
+    );
+
+    await useAppStore.getState().bootstrap();
+
+    const s = useAppStore.getState();
+    expect(s.pubgRunning).toBe(true);
+    expect(s.pubgReplayCheck).toEqual(autoEnabledReplay);
+    expect(s.pubgReplayModalOpen).toBe(true);
+    expect(s.roughCutJobs).toHaveLength(1);
+    expect(s.availableUpdate?.has_update).toBe(true);
+    expect(s.exportAudioMode).toBe('exclude_mic');
+
+    // Upserting an existing job updates it in-place without duplicating
+    s.handleRoughCutStatus({
+      ...failedJob,
+      phase: 'cutting',
+      completed_clips: 2,
+      total_clips: 5,
+      updated_at_ms: 1798460200000,
+    });
+    expect(useAppStore.getState().roughCutJobs).toHaveLength(1);
+    expect(useAppStore.getState().roughCutJobs[0]).toMatchObject({
+      job_id: 'j1',
+      phase: 'cutting',
+      completed_clips: 2,
+      total_clips: 5,
+    });
+
+    // Adding 24 more jobs sorts updated_at_ms descending and caps at 20
+    for (let i = 2; i <= 25; i += 1) {
+      useAppStore.getState().handleRoughCutStatus(
+        makeRoughCutJob({
+          job_id: `j${i}`,
+          updated_at_ms: 1798460000000 + i * 1000,
+        }),
+      );
+    }
+    const capped = useAppStore.getState().roughCutJobs;
+    expect(capped).toHaveLength(20);
+    expect(capped[0]?.job_id).toBe('j1'); // updated_at_ms 1798460200000 is newest
+    expect(capped[1]?.job_id).toBe('j25');
+    expect(capped[19]?.job_id).toBe('j7');
+
+    // Bootstrap with disabled_while_running opens modal; enabled keeps modal closed
+    ipcMock.getBootstrapState.mockResolvedValueOnce(
+      makeBootstrapState({
+        pubg_running: true,
+        pubg_replay_check: {
+          status: 'disabled_while_running',
+          ini_path: 'C:\\GameUserSettings.ini',
+          was_readonly_restored: false,
+          message: '检测到 PUBG 正在运行且回放已关闭',
+        },
+      }),
+    );
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().pubgReplayModalOpen).toBe(true);
+
+    ipcMock.getBootstrapState.mockResolvedValueOnce(
+      makeBootstrapState({
+        pubg_running: false,
+        pubg_replay_check: {
+          status: 'enabled',
+          ini_path: 'C:\\GameUserSettings.ini',
+          was_readonly_restored: false,
+          message: 'PUBG 回放已开启',
+        },
+      }),
+    );
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().pubgReplayModalOpen).toBe(false);
+  });
+
+  it('startExport_sends_audio_mode_from_override_store_and_request_overload', async () => {
+    const seg = {
+      match_folder: '2026-12-28_20-15-30_Erangel_4K_#3',
+      clip_id: 'clip_01',
+      trim_start_sec: 10,
+      trim_end_sec: 30,
+    };
+    ipcMock.startExport.mockResolvedValue({
+      job_id: 'exp_audio_1',
+      output_path: '/app/exports/out.mp4',
+    });
+
+    // Uses store exportAudioMode when 3rd arg omitted
+    useAppStore.getState().setExportAudioMode('exclude_mic');
+    await useAppStore.getState().startExport('Erangel', [seg]);
+    expect(ipcMock.startExport).toHaveBeenLastCalledWith({
+      label: 'Erangel',
+      segments: [seg],
+      audio_mode: 'exclude_mic',
+    });
+
+    // Explicit 3rd arg overrides store exportAudioMode
+    await useAppStore.getState().startExport('Erangel', [seg], 'game_only');
+    expect(ipcMock.startExport).toHaveBeenLastCalledWith({
+      label: 'Erangel',
+      segments: [seg],
+      audio_mode: 'game_only',
+    });
+
+    // Request-object overload defaults missing audio_mode from store, preserves explicit audio_mode
+    await useAppStore.getState().startExport({ label: 'Montage', segments: [seg] });
+    expect(ipcMock.startExport).toHaveBeenLastCalledWith({
+      label: 'Montage',
+      segments: [seg],
+      audio_mode: 'exclude_mic',
+    });
+
+    await useAppStore.getState().startExport({
+      label: 'SilentMontage',
+      segments: [seg],
+      audio_mode: 'mute',
+    });
+    expect(ipcMock.startExport).toHaveBeenLastCalledWith({
+      label: 'SilentMontage',
+      segments: [seg],
+      audio_mode: 'mute',
+    });
+  });
+
+  it('dismissRoughCutJob_removes_optimistically_rolls_back_on_error_and_retryRoughCut_invokes_ipc', async () => {
+    const job1 = makeRoughCutJob({ job_id: 'rc_1', phase: 'failed', updated_at_ms: 200 });
+    const job2 = makeRoughCutJob({ job_id: 'rc_2', phase: 'completed', updated_at_ms: 100 });
+    useAppStore.setState({ roughCutJobs: [job1, job2] });
+
+    ipcMock.retryRoughCut.mockResolvedValueOnce(undefined);
+    await useAppStore.getState().retryRoughCut('rc_1');
+    expect(ipcMock.retryRoughCut).toHaveBeenCalledWith('rc_1');
+
+    // Successful dismiss removes job cleanly
+    ipcMock.dismissRoughCutJob.mockResolvedValueOnce(undefined);
+    await useAppStore.getState().dismissRoughCutJob('rc_2');
+    expect(ipcMock.dismissRoughCutJob).toHaveBeenCalledWith('rc_2');
+    expect(useAppStore.getState().roughCutJobs.map((j) => j.job_id)).toEqual(['rc_1']);
+
+    // Failed dismiss rolls back list and pushes error toast
+    ipcMock.dismissRoughCutJob.mockRejectedValueOnce(new Error('disk locked'));
+    await useAppStore.getState().dismissRoughCutJob('rc_1');
+    expect(useAppStore.getState().roughCutJobs.map((j) => j.job_id)).toEqual(['rc_1']);
+    expect(useAppStore.getState().toasts.at(-1)?.level).toBe('error');
+  });
+
+  it('handlePubgReplayAlert_and_checkPubgReplay_manage_modal_and_banner_state', async () => {
+    const runningWarn: PubgReplayCheckResult = {
+      status: 'disabled_while_running',
+      ini_path: 'C:\\GameUserSettings.ini',
+      was_readonly_restored: false,
+      message: 'PUBG 正在运行且回放录制已关闭',
+    };
+
+    useAppStore.getState().handlePubgReplayAlert(runningWarn);
+    expect(useAppStore.getState().pubgReplayCheck).toEqual(runningWarn);
+    expect(useAppStore.getState().pubgReplayModalOpen).toBe(true);
+
+    // Dismissing modal hides modal but preserves pubgReplayCheck so persistent amber banner stays visible
+    useAppStore.getState().dismissPubgReplayModal();
+    expect(useAppStore.getState().pubgReplayModalOpen).toBe(false);
+    expect(useAppStore.getState().pubgReplayCheck?.status).toBe('disabled_while_running');
+
+    // Post-exit auto_enabled alert re-opens modal
+    const autoFixed: PubgReplayCheckResult = {
+      status: 'auto_enabled',
+      ini_path: 'C:\\GameUserSettings.ini',
+      was_readonly_restored: false,
+      message: '已自动开启 PUBG 回放录制',
+    };
+    useAppStore.getState().handlePubgReplayAlert(autoFixed);
+    expect(useAppStore.getState().pubgReplayModalOpen).toBe(true);
+    expect(useAppStore.getState().pubgReplayCheck).toEqual(autoFixed);
+
+    // Manual re-check returning enabled closes modal and updates status
+    ipcMock.checkPubgReplaySetting.mockResolvedValueOnce({
+      status: 'enabled',
+      ini_path: 'C:\\GameUserSettings.ini',
+      was_readonly_restored: false,
+      message: '回放已开启',
+    });
+    const res = await useAppStore.getState().checkPubgReplay(true, true);
+    expect(ipcMock.checkPubgReplaySetting).toHaveBeenCalledWith(true, true);
+    expect(res?.status).toBe('enabled');
+    expect(useAppStore.getState().pubgReplayModalOpen).toBe(false);
+    expect(useAppStore.getState().pubgReplayCheck?.status).toBe('enabled');
+  });
+
+  it('confirmAppExit_supports_update_reason_and_full_workload_close_confirm_payload', async () => {
+    ipcMock.confirmAppExit.mockResolvedValue(undefined);
+
+    const payload = {
+      active_count: 2,
+      active_uploads: 0,
+      is_recording: true,
+      active_rough_cuts: true,
+      active_export: false,
+      reason: 'update' as const,
+    };
+    useAppStore.getState().setCloseConfirmOpen(true, payload);
+
+    expect(useAppStore.getState().closeConfirmOpen).toBe(true);
+    expect(useAppStore.getState().closeConfirmActiveCount).toBe(2);
+    expect(useAppStore.getState().closeConfirmPayload).toEqual(payload);
+
+    await useAppStore.getState().confirmAppExit('update');
+    expect(ipcMock.confirmAppExit).toHaveBeenCalledWith('update');
+    expect(useAppStore.getState().closeConfirmOpen).toBe(false);
+    expect(useAppStore.getState().closeConfirmActiveCount).toBe(0);
+    expect(useAppStore.getState().closeConfirmPayload).toBeNull();
+
+    // Omitting explicit reason reuses payload.reason
+    useAppStore.getState().setCloseConfirmOpen(true, payload);
+    await useAppStore.getState().confirmAppExit();
+    expect(ipcMock.confirmAppExit).toHaveBeenLastCalledWith('update');
+  });
+
+  it('pubg_status_audio_devices_and_updater_actions_manage_state_cleanly', async () => {
+    useAppStore.getState().setPubgRunning(true);
+    expect(useAppStore.getState().pubgRunning).toBe(true);
+
+    ipcMock.checkPubgStatus.mockResolvedValueOnce(false);
+    const running = await useAppStore.getState().refreshPubgStatus();
+    expect(running).toBe(false);
+    expect(useAppStore.getState().pubgRunning).toBe(false);
+
+    ipcMock.listObsAudioDevices.mockResolvedValueOnce({
+      desktop: [
+        { id: 'default', name: '默认设备' },
+        { id: '{vm-id}', name: 'Voicemeeter Input' },
+      ],
+      mic: [
+        { id: 'default', name: '默认设备' },
+        { id: '{usb-mic}', name: 'HyperX SoloCast' },
+      ],
+    });
+    const devices = await useAppStore.getState().refreshObsAudioDevices();
+    expect(devices?.desktop).toHaveLength(2);
+    expect(useAppStore.getState().obsAudioDevices.mic[1]?.id).toBe('{usb-mic}');
+
+    const update = makeUpdateResult();
+    useAppStore.getState().handleUpdateAvailable(update);
+    expect(useAppStore.getState().availableUpdate?.latest_tag).toBe('alpha0.4');
+
+    ipcMock.checkForUpdates.mockResolvedValueOnce({
+      ...update,
+      has_update: false,
+    });
+    await useAppStore.getState().checkForUpdates();
+    expect(useAppStore.getState().updateChecking).toBe(false);
+    expect(useAppStore.getState().availableUpdate?.has_update).toBe(false);
+
+    let resolveDownload!: () => void;
+    ipcMock.downloadAndApplyUpdate.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveDownload = resolve;
+        }),
+    );
+    const dlPromise = useAppStore.getState().startUpdateDownload();
+    expect(useAppStore.getState().updateDownloading).toBe(true);
+
+    useAppStore.getState().handleUpdateProgress({
+      downloaded_bytes: 3_500_000,
+      total_bytes: 7_000_000,
+      percent: 50,
+      stage: 'downloading',
+    });
+    expect(useAppStore.getState().updateProgress?.percent).toBe(50);
+
+    ipcMock.cancelUpdateDownload.mockResolvedValueOnce(undefined);
+    await useAppStore.getState().cancelUpdateDownload();
+    expect(ipcMock.cancelUpdateDownload).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().updateDownloading).toBe(false);
+    expect(useAppStore.getState().updateProgress).toBeNull();
+
+    resolveDownload();
+    await dlPromise;
+    expect(useAppStore.getState().updateDownloading).toBe(false);
   });
 });

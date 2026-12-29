@@ -16,13 +16,19 @@ import type {
   ManualMarkEvent,
   MatchManifest,
   MontageDraft,
+  ObsAudioDevices,
   ObsConnectionState,
   OpenFolderKind,
   PluginAuthResult,
   PluginDiscoveryResult,
   PluginQrEvent,
+  PubgReplayCheckResult,
+  PubgStatusEvent,
+  RoughCutJobRecord,
   StorageStats,
+  UpdateCheckResult,
   UpdateClipArgs,
+  UpdateProgressEvent,
   UploadFinishedEvent,
   UploadProgressEvent,
   UploadRequest,
@@ -31,8 +37,10 @@ import type {
 
 export interface SubscribeEventHandlers {
   onObsStatus?: (state: ObsConnectionState) => void;
+  onPubgStatus?: (event: PubgStatusEvent) => void;
   onMatchProcessed?: (manifest: MatchManifest) => void;
   onManualMark?: (event: ManualMarkEvent) => void;
+  onRoughCutStatus?: (job: RoughCutJobRecord) => void;
   onExportProgress?: (progress: ExportProgressEvent) => void;
   onExportFinished?: (finished: ExportFinishedEvent) => void;
   onWarning?: (message: string) => void;
@@ -40,6 +48,9 @@ export interface SubscribeEventHandlers {
   onUploadFinished?: (finished: UploadFinishedEvent) => void;
   onPluginQr?: (event: PluginQrEvent) => void;
   onCloseConfirmNeeded?: (event: CloseConfirmNeededEvent) => void;
+  onUpdateAvailable?: (result: UpdateCheckResult) => void;
+  onUpdateProgress?: (progress: UpdateProgressEvent) => void;
+  onPubgReplayAlert?: (result: PubgReplayCheckResult) => void;
 }
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -63,6 +74,12 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   merge_gap_sec: 25,
   default_export_pre_sec: 15,
   default_export_post_sec: 5,
+  close_to_tray: true,
+  auto_enable_pubg_replay: true,
+  desktop_audio_device_id: 'default',
+  mic_audio_device_id: 'default',
+  capture_pubg_audio_track: false,
+  default_export_audio_mode: 'all',
   event_windows: {
     knockout: { enabled: true, pre_sec: 30, post_sec: 10 },
     kill: { enabled: true, pre_sec: 30, post_sec: 10 },
@@ -87,6 +104,13 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   plugins: {
     ephemeral_auth_on_exit: false,
     last_plugin_id: null,
+  },
+  updater: {
+    auto_check_on_startup: true,
+    include_prerelease: true,
+    source: 'github',
+    mirror_preset: 'gh_proxy',
+    custom_mirror_url: '',
   },
 };
 
@@ -279,8 +303,8 @@ export function renderUploadTemplate(
 
 function createBrowserFallbackBootstrap(): BootstrapState {
   return {
-    app_display_version: 'alpha0.2',
-    app_semver: '0.2.0-alpha.2',
+    app_display_version: 'alpha0.3',
+    app_semver: '0.3.0-alpha.3',
     config: structuredClone(DEFAULT_APP_CONFIG),
     paths: {
       app_root: '.',
@@ -296,6 +320,10 @@ function createBrowserFallbackBootstrap(): BootstrapState {
     montage_draft: { schema_version: 1, items: [] },
     storage_stats: { cache_bytes: 0, clips_bytes: 0, exports_bytes: 0 },
     obs_state: { state: 'disconnected' },
+    pubg_running: false,
+    rough_cut_jobs: [],
+    pubg_replay_check: null,
+    available_update: null,
   };
 }
 
@@ -437,6 +465,99 @@ export const ipc = {
     return invoke<void>('confirm_exit_cancel_uploads');
   },
 
+  async checkPubgStatus(): Promise<boolean> {
+    if (!isTauriRuntime()) {
+      return false;
+    }
+    return invoke<boolean>('check_pubg_status');
+  },
+
+  async checkPubgReplaySetting(
+    autoFix: boolean,
+    forceInsert?: boolean,
+  ): Promise<PubgReplayCheckResult> {
+    if (!isTauriRuntime()) {
+      return {
+        status: 'file_not_found',
+        ini_path: '',
+        was_readonly_restored: false,
+        message: '浏览器预览模式无法检测本地 PUBG 配置',
+      };
+    }
+    return invoke<PubgReplayCheckResult>('check_pubg_replay_setting', {
+      autoFix,
+      forceInsert: forceInsert ?? null,
+    });
+  },
+
+  async listObsAudioDevices(): Promise<ObsAudioDevices> {
+    if (!isTauriRuntime()) {
+      return {
+        desktop: [{ id: 'default', name: '默认设备' }],
+        mic: [{ id: 'default', name: '默认设备' }],
+      };
+    }
+    return invoke<ObsAudioDevices>('list_obs_audio_devices');
+  },
+
+  async retryRoughCut(jobId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    return invoke<void>('retry_rough_cut', { jobId });
+  },
+
+  async dismissRoughCutJob(jobId: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    return invoke<void>('dismiss_rough_cut_job', { jobId });
+  },
+
+  async checkForUpdates(): Promise<UpdateCheckResult> {
+    if (!isTauriRuntime()) {
+      return {
+        current_version: '0.3.0-alpha.3',
+        has_update: false,
+        can_auto_apply: false,
+        latest_tag: null,
+        latest_version: null,
+        prerelease: false,
+        published_at: null,
+        notes: '',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases',
+        download_url: null,
+        sha256: null,
+        size_bytes: null,
+        source_used: 'browser-preview',
+      };
+    }
+    return invoke<UpdateCheckResult>('check_for_updates');
+  },
+
+  async downloadAndApplyUpdate(): Promise<void> {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    return invoke<void>('download_and_apply_update');
+  },
+
+  async cancelUpdateDownload(): Promise<void> {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    return invoke<void>('cancel_update_download');
+  },
+
+  async confirmAppExit(reason?: string): Promise<void> {
+    if (!isTauriRuntime()) {
+      return;
+    }
+    return invoke<void>('confirm_app_exit', {
+      reason: reason ?? null,
+    });
+  },
+
   async openExternalUrl(url: string): Promise<void> {
     if (!url) {
       return;
@@ -504,6 +625,19 @@ export const ipc = {
       );
     }
 
+    if (handlers.onPubgStatus) {
+      const cb = handlers.onPubgStatus;
+      unlisteners.push(
+        await listen<PubgStatusEvent | boolean>('pubg-status', (event) => {
+          const payload: PubgStatusEvent =
+            typeof event.payload === 'boolean'
+              ? { running: event.payload }
+              : { running: Boolean(event.payload?.running) };
+          cb(payload);
+        }),
+      );
+    }
+
     if (handlers.onMatchProcessed) {
       const cb = handlers.onMatchProcessed;
       unlisteners.push(
@@ -522,6 +656,15 @@ export const ipc = {
               ? { timestamp_ms: event.payload }
               : event.payload;
           cb(payload);
+        }),
+      );
+    }
+
+    if (handlers.onRoughCutStatus) {
+      const cb = handlers.onRoughCutStatus;
+      unlisteners.push(
+        await listen<RoughCutJobRecord>('rough-cut-status', (event) => {
+          cb(event.payload);
         }),
       );
     }
@@ -599,6 +742,33 @@ export const ipc = {
             cb(payload);
           },
         ),
+      );
+    }
+
+    if (handlers.onUpdateAvailable) {
+      const cb = handlers.onUpdateAvailable;
+      unlisteners.push(
+        await listen<UpdateCheckResult>('update-available', (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+
+    if (handlers.onUpdateProgress) {
+      const cb = handlers.onUpdateProgress;
+      unlisteners.push(
+        await listen<UpdateProgressEvent>('update-progress', (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+
+    if (handlers.onPubgReplayAlert) {
+      const cb = handlers.onPubgReplayAlert;
+      unlisteners.push(
+        await listen<PubgReplayCheckResult>('pubg-replay-alert', (event) => {
+          cb(event.payload);
+        }),
       );
     }
 

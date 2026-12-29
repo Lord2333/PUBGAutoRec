@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import { Check, Download, Star, Trash2, X } from 'lucide-react';
+import { Check, Download, Star, Trash2, Volume2, X } from 'lucide-react';
 import { formatClipEventTitle, formatMatchClock } from '@/lib/timelineMath';
 import { getSelectedSummary, useAppStore } from '@/store/useAppStore';
+import type { ExportAudioMode } from '@/types/ipc';
 
 function clampWindowSec(raw: string, fallback: number): number {
   const parsed = Number.parseFloat(raw);
@@ -18,6 +19,8 @@ export function ClipActionBar() {
   const activeClipId = useAppStore((s) => s.activeClipId);
   const config = useAppStore((s) => s.config);
   const exportJob = useAppStore((s) => s.exportJob);
+  const exportAudioMode = useAppStore((s) => s.exportAudioMode);
+  const setExportAudioMode = useAppStore((s) => s.setExportAudioMode);
   const toggleClipFavorite = useAppStore((s) => s.toggleClipFavorite);
   const deleteClip = useAppStore((s) => s.deleteClip);
   const applyRetainWindow = useAppStore((s) => s.applyRetainWindow);
@@ -107,6 +110,8 @@ export function ClipActionBar() {
     await deleteClip(activeMatch.folder_name, activeClip.id);
   };
 
+  const safeAudioMode: ExportAudioMode = exportAudioMode ?? 'all';
+
   const handleExport = async () => {
     const selectedClips = activeMatch.clips.filter((clip) => clip.selected);
     if (selectedClips.length === 0) return;
@@ -119,7 +124,7 @@ export function ClipActionBar() {
     }));
 
     const label = activeMatch.map_name || activeMatch.folder_name;
-    await startExport(label, segments);
+    await startExport(label, segments, safeAudioMode);
   };
 
   const isExporting = exportJob?.status === 'running';
@@ -262,8 +267,8 @@ export function ClipActionBar() {
         </div>
       </div>
 
-      {/* Right: Selected Summary + Amber Export CTA */}
-      <div className="flex items-center gap-3.5 shrink-0">
+      {/* Right: Selected Summary + Export Audio Track + Amber Export CTA */}
+      <div className="flex items-center gap-2.5 shrink-0">
         <span
           data-testid="selected-summary"
           className="text-xs font-mono tabular-nums text-slate-300 whitespace-nowrap"
@@ -273,6 +278,27 @@ export function ClipActionBar() {
             {formatMatchClock(summary.totalSec)}
           </span>
         </span>
+
+        <div className="relative inline-flex items-center">
+          <Volume2
+            className="pointer-events-none absolute left-2 h-3.5 w-3.5 text-slate-400"
+            aria-hidden="true"
+          />
+          <select
+            aria-label="导出音轨"
+            data-testid="clip-export-audio-select"
+            value={safeAudioMode}
+            disabled={isExporting}
+            onChange={(e) => setExportAudioMode(e.target.value as ExportAudioMode)}
+            title="选择本次导出的音轨模式"
+            className="h-8 rounded-lg border border-white/10 bg-[#181B23] hover:border-white/20 focus:border-[#F5A623]/70 pl-7 pr-2.5 text-xs font-medium text-slate-200 outline-none transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <option value="all">保留全部声音</option>
+            <option value="exclude_mic">剔除麦克风</option>
+            <option value="game_only">纯游戏原声</option>
+            <option value="mute">静音</option>
+          </select>
+        </div>
 
         <button
           type="button"

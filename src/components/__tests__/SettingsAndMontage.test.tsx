@@ -33,6 +33,15 @@ const mockIpc = vi.hoisted(() => ({
   getExportMeta: vi.fn(),
   confirmExitCancelUploads: vi.fn(),
   openExternalUrl: vi.fn(),
+  checkPubgStatus: vi.fn(),
+  checkPubgReplaySetting: vi.fn(),
+  listObsAudioDevices: vi.fn(),
+  retryRoughCut: vi.fn(),
+  dismissRoughCutJob: vi.fn(),
+  checkForUpdates: vi.fn(),
+  downloadAndApplyUpdate: vi.fn(),
+  cancelUpdateDownload: vi.fn(),
+  confirmAppExit: vi.fn(),
 }));
 
 vi.mock('@/lib/ipc', async (importOriginal) => {
@@ -67,6 +76,12 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
   const base = structuredClone(DEFAULT_APP_CONFIG);
   return {
     ...base,
+    close_to_tray: base.close_to_tray ?? true,
+    auto_enable_pubg_replay: base.auto_enable_pubg_replay ?? true,
+    desktop_audio_device_id: base.desktop_audio_device_id ?? 'default',
+    mic_audio_device_id: base.mic_audio_device_id ?? 'default',
+    capture_pubg_audio_track: base.capture_pubg_audio_track ?? false,
+    default_export_audio_mode: base.default_export_audio_mode ?? 'all',
     ...overrides,
     event_windows: {
       ...base.event_windows,
@@ -79,6 +94,16 @@ function makeConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     plugins: {
       ...(base.plugins ?? { ephemeral_auth_on_exit: false, last_plugin_id: null }),
       ...(overrides.plugins ?? {}),
+    },
+    updater: {
+      ...(base.updater ?? {
+        auto_check_on_startup: true,
+        include_prerelease: true,
+        source: 'github',
+        mirror_preset: 'gh_proxy',
+        custom_mirror_url: '',
+      }),
+      ...(overrides.updater ?? {}),
     },
   };
 }
@@ -308,12 +333,41 @@ beforeEach(() => {
     account_name: null,
     message: '已清除凭证',
   }));
+  mockIpc.openExternalUrl.mockResolvedValue(undefined);
+  mockIpc.checkPubgStatus.mockResolvedValue(false);
+  mockIpc.checkPubgReplaySetting.mockResolvedValue({
+    status: 'enabled',
+    ini_path: 'C:\\Users\\Netcafe\\AppData\\Local\\TslGame\\Saved\\Config\\WindowsNoEditor\\GameUserSettings.ini',
+    was_readonly_restored: false,
+    message: 'PUBG 回放（Demo）录制已开启',
+  });
+  mockIpc.listObsAudioDevices.mockResolvedValue({ desktop: [], mic: [] });
+  mockIpc.retryRoughCut.mockResolvedValue(undefined);
+  mockIpc.dismissRoughCutJob.mockResolvedValue(undefined);
+  mockIpc.checkForUpdates.mockResolvedValue({
+    current_version: '0.3.0-alpha.3',
+    has_update: false,
+    can_auto_apply: false,
+    latest_tag: 'alpha0.3',
+    latest_version: '0.3.0-alpha.3',
+    prerelease: true,
+    published_at: null,
+    notes: '',
+    release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases',
+    download_url: null,
+    sha256: null,
+    size_bytes: null,
+    source_used: 'github',
+  });
+  mockIpc.downloadAndApplyUpdate.mockResolvedValue(undefined);
+  mockIpc.cancelUpdateDownload.mockResolvedValue(undefined);
+  mockIpc.confirmAppExit.mockResolvedValue(undefined);
 
   useAppStore.setState({
     ...structuredClone(INITIAL_STORE_STATE),
     initialized: true,
-    appDisplayVersion: 'alpha0.2',
-    appSemver: '0.2.0-alpha.2',
+    appDisplayVersion: 'alpha0.3',
+    appSemver: '0.3.0-alpha.3',
     config: defaultConfig,
     paths: defaultPaths,
     matches: [],
@@ -342,8 +396,8 @@ describe('SettingsModal', () => {
 
     render(<SettingsModal isOpen={true} onClose={onClose} />);
 
-    // Version badge in footer matches alpha0.2 (0.2.0-alpha.2)
-    expect(screen.getByText('PUBGAutoRec alpha0.2 (0.2.0-alpha.2)')).toBeInTheDocument();
+    // Version badge in footer matches alpha0.3 (0.3.0-alpha.3)
+    expect(screen.getByText('PUBGAutoRec alpha0.3 (0.3.0-alpha.3)')).toBeInTheDocument();
 
     // Switch to 自定义水印 tab
     await user.click(screen.getByRole('tab', { name: /自定义水印/ }));
@@ -661,7 +715,7 @@ describe('SettingsModal', () => {
     await user.click(screen.getByRole('tab', { name: /上传插件/ }));
 
     expect(screen.getByText(/尚未检测到上传插件/)).toBeInTheDocument();
-    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.2-win-x64\.zip/)).toBeInTheDocument();
+    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.3-win-x64\.zip/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /打开 \.\/plugins\/ 目录/ })).toBeInTheDocument();
   });
 
@@ -846,6 +900,383 @@ describe('SettingsModal', () => {
     expect(within(pan115Drawer).queryByText('二维码已刷新')).not.toBeInTheDocument();
     expect(within(pan115Drawer).queryByText(/有效期约 180 秒/)).not.toBeInTheDocument();
   });
+
+  it('renders dual audio device pickers, tray/replay toggles, and About tab with update red dot & source switcher', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    mockIpc.listObsAudioDevices.mockResolvedValue({
+      desktop: [
+        { id: 'default', name: 'Default' },
+        { id: '{guid-vm}', name: 'Voicemeeter Input (VB-Audio)' },
+      ],
+      mic: [
+        { id: 'default', name: 'Default' },
+        { id: '{guid-usb-mic}', name: 'HyperX QuadCast USB Mic' },
+      ],
+    });
+    mockIpc.checkPubgReplaySetting.mockResolvedValue({
+      status: 'auto_enabled',
+      ini_path: 'C:\\Users\\Netcafe\\AppData\\Local\\TslGame\\Saved\\Config\\WindowsNoEditor\\GameUserSettings.ini',
+      was_readonly_restored: true,
+      message: '已自动开启 PUBG 回放录制并恢复只读属性',
+    });
+
+    useAppStore.setState({
+      obsState: { state: 'idle' },
+      obsAudioDevices: {
+        desktop: [
+          { id: 'default', name: 'Default' },
+          { id: '{guid-vm}', name: 'Voicemeeter Input (VB-Audio)' },
+        ],
+        mic: [
+          { id: 'default', name: 'Default' },
+          { id: '{guid-usb-mic}', name: 'HyperX QuadCast USB Mic' },
+        ],
+      },
+      config: makeConfig({
+        desktop_audio_device_id: '{saved-netcafe-device}',
+        mic_audio_device_id: 'default',
+      }),
+      pubgReplayCheck: {
+        status: 'disabled_while_running',
+        ini_path: 'C:\\Users\\Netcafe\\AppData\\Local\\TslGame\\Saved\\Config\\WindowsNoEditor\\GameUserSettings.ini',
+        was_readonly_restored: false,
+        message: '检测到 PUBG 正在运行且回放录制已关闭',
+      },
+      availableUpdate: {
+        current_version: '0.3.0-alpha.3',
+        has_update: true,
+        can_auto_apply: true,
+        latest_tag: 'alpha0.4',
+        latest_version: '0.4.0-alpha.4',
+        prerelease: true,
+        published_at: '2026-12-30T08:00:00Z',
+        notes: '修复多声卡识别并优化粗剪队列',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+        download_url:
+          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+        sha256: 'a'.repeat(64),
+        size_bytes: 7_340_032,
+        source_used: 'github',
+      },
+    });
+
+    render(<SettingsModal isOpen={true} onClose={onClose} />);
+
+    // Red dot is visible on the About tab before even switching tabs
+    expect(screen.getByTestId('settings-about-update-dot')).toBeInTheDocument();
+
+    // Switch to 录制与热键 -> auto-refreshes OBS audio devices because obsState.state === 'idle'
+    await user.click(screen.getByRole('tab', { name: /录制与热键/ }));
+    await waitFor(() => {
+      expect(mockIpc.listObsAudioDevices).toHaveBeenCalledTimes(1);
+    });
+
+    // 3-way CaptureMode selector
+    expect(screen.getByRole('button', { name: /游戏窗口/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /全屏游戏/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /显示器捕获/ })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /全屏游戏/ }));
+
+    // Dual audio device pickers preserve default + previously saved device + enumerated devices
+    const desktopSelect = screen.getByLabelText(/电脑音频设备/) as HTMLSelectElement;
+    const micSelect = screen.getByLabelText(/麦克风设备/) as HTMLSelectElement;
+    expect(desktopSelect.value).toBe('{saved-netcafe-device}');
+    expect(
+      Array.from(desktopSelect.options).map((o) => o.value),
+    ).toEqual(expect.arrayContaining(['default', '{guid-vm}', '{saved-netcafe-device}']));
+    await user.selectOptions(desktopSelect, '{guid-vm}');
+    await user.selectOptions(micSelect, '{guid-usb-mic}');
+
+    // Manual 刷新设备 button calls listObsAudioDevices again
+    await user.click(screen.getByRole('button', { name: /刷新设备/ }));
+    await waitFor(() => {
+      expect(mockIpc.listObsAudioDevices).toHaveBeenCalledTimes(2);
+    });
+
+    // Track 4 toggle & Win11 24H2+ hint
+    expect(
+      screen.getByText(/仅建议 Win11 24H2\+ 开启，可彻底剔除 KOOK\/YY 开黑语音/),
+    ).toBeInTheDocument();
+    const track4Toggle = screen.getByLabelText(/录制纯 PUBG 游戏音轨 \(Track 4\)/);
+    expect(track4Toggle).not.toBeChecked();
+    await user.click(track4Toggle);
+    expect(track4Toggle).toBeChecked();
+
+    // Default export audio mode select
+    const exportAudioSelect = screen.getByLabelText(/默认导出音轨模式/);
+    await user.selectOptions(exportAudioSelect, 'exclude_mic');
+    expect(exportAudioSelect).toHaveValue('exclude_mic');
+
+    // Tray & PUBG replay toggles + status badge + immediate check button
+    const trayToggle = screen.getByLabelText(/点击关闭按钮最小化到系统托盘/);
+    expect(trayToggle).toBeChecked();
+    await user.click(trayToggle);
+    expect(trayToggle).not.toBeChecked();
+
+    expect(screen.getByText(/启动时自动检查并开启 PUBG 回放 \(Demo\) 录制/)).toBeInTheDocument();
+    expect(screen.getByTestId('pubg-replay-status-badge')).toHaveTextContent('运行中未开启');
+
+    await user.click(screen.getByRole('button', { name: /立即检查\/开启/ }));
+    await waitFor(() => {
+      expect(mockIpc.checkPubgReplaySetting).toHaveBeenCalledWith(true, true);
+    });
+    expect(screen.getByTestId('pubg-replay-status-badge')).toHaveTextContent('已自动开启');
+
+    // Switch to 关于 tab
+    await user.click(screen.getByRole('tab', { name: /关于/ }));
+    expect(screen.getByText('alpha0.3 (0.3.0-alpha.3)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /检查更新/ })).toBeInTheDocument();
+
+    // GitHub repo link opens externally
+    await user.click(
+      screen.getByRole('button', { name: /https:\/\/github\.com\/Lord2333\/PUBGAutoRec/ }),
+    );
+    expect(mockIpc.openExternalUrl).toHaveBeenCalledWith(
+      'https://github.com/Lord2333/PUBGAutoRec',
+    );
+
+    // Update card details & actions
+    const updateCard = screen.getByTestId('about-update-card');
+    expect(within(updateCard).getByText('alpha0.4')).toBeInTheDocument();
+    expect(within(updateCard).getByText(/7\.0 MB/)).toBeInTheDocument();
+    expect(within(updateCard).getByText(/修复多声卡识别并优化粗剪队列/)).toBeInTheDocument();
+
+    await user.click(within(updateCard).getByRole('button', { name: /浏览器打开 Release 页/ }));
+    expect(mockIpc.openExternalUrl).toHaveBeenCalledWith(
+      'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+    );
+
+    const applyBtn = within(updateCard).getByRole('button', { name: /一键更新并重启/ });
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+    await waitFor(() => {
+      expect(mockIpc.downloadAndApplyUpdate).toHaveBeenCalledTimes(1);
+    });
+
+    // Live download progress + cancel button while downloading
+    act(() => {
+      useAppStore.setState({
+        updateDownloading: true,
+        updateProgress: {
+          downloaded_bytes: 3_670_016,
+          total_bytes: 7_340_032,
+          percent: 50,
+          stage: 'downloading',
+        },
+      });
+    });
+
+    expect(applyBtn).toBeDisabled();
+    expect(within(updateCard).getByTestId('about-update-progress')).toHaveTextContent('50%');
+    await user.click(within(updateCard).getByRole('button', { name: /取消下载/ }));
+    await waitFor(() => {
+      expect(mockIpc.cancelUpdateDownload).toHaveBeenCalledTimes(1);
+    });
+
+    // Click 保存设置 and verify all alpha0.3 fields are saved cleanly
+    await user.click(screen.getByRole('button', { name: /保存设置/ }));
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    expect(mockIpc.saveAppConfig).toHaveBeenCalled();
+    const saved = mockIpc.saveAppConfig.mock.calls.at(-1)?.[0] as AppConfig;
+    expect(saved.capture_mode).toBe('game_fullscreen');
+    expect(saved.desktop_audio_device_id).toBe('{guid-vm}');
+    expect(saved.mic_audio_device_id).toBe('{guid-usb-mic}');
+    expect(saved.capture_pubg_audio_track).toBe(true);
+    expect(saved.default_export_audio_mode).toBe('exclude_mic');
+    expect(saved.close_to_tray).toBe(false);
+  });
+
+  it('saves mirror updater config before calling checkForUpdates when clicking 检查更新 and shows up-to-date status', async () => {
+    const user = userEvent.setup();
+    const callOrder: string[] = [];
+
+    mockIpc.saveAppConfig.mockImplementation(async (cfg: AppConfig) => {
+      callOrder.push('saveAppConfig');
+      return {
+        config: cfg,
+        paths: makePaths(),
+        warnings: [],
+      };
+    });
+    mockIpc.checkForUpdates.mockImplementation(async () => {
+      callOrder.push('checkForUpdates');
+      return {
+        current_version: '0.3.0-alpha.3',
+        has_update: false,
+        can_auto_apply: false,
+        latest_tag: 'alpha0.3',
+        latest_version: '0.3.0-alpha.3',
+        prerelease: true,
+        published_at: null,
+        notes: '',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases',
+        download_url: null,
+        sha256: null,
+        size_bytes: null,
+        source_used: 'mirror:ghfast',
+      };
+    });
+
+    render(<SettingsModal isOpen={true} onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole('tab', { name: /关于/ }));
+    expect(screen.queryByTestId('settings-about-update-dot')).not.toBeInTheDocument();
+
+    // Switch to 国内加速镜像 and pick custom HTTPS mirror prefix, then switch to ghfast
+    await user.click(screen.getByRole('button', { name: /国内加速镜像/ }));
+    const presetSelect = screen.getByLabelText(/镜像预设/);
+    await user.selectOptions(presetSelect, 'custom');
+    const customInput = screen.getByLabelText(/自定义 HTTPS 镜像前缀/);
+    await user.type(customInput, 'https://mirror.example.com/');
+    await user.selectOptions(presetSelect, 'ghfast');
+
+    // Toggle prerelease off
+    const prereleaseToggle = screen.getByLabelText(/接收测试版 \(alpha\/beta\)/);
+    expect(prereleaseToggle).toBeChecked();
+    await user.click(prereleaseToggle);
+    expect(prereleaseToggle).not.toBeChecked();
+
+    // Click 检查更新 -> must save dirty updater config FIRST, then invoke checkForUpdates
+    await user.click(screen.getByRole('button', { name: /检查更新/ }));
+
+    await waitFor(() => {
+      expect(mockIpc.checkForUpdates).toHaveBeenCalledTimes(1);
+    });
+
+    expect(callOrder).toEqual(['saveAppConfig', 'checkForUpdates']);
+    const savedCfg = mockIpc.saveAppConfig.mock.calls[0][0] as AppConfig;
+    expect(savedCfg.updater).toEqual({
+      auto_check_on_startup: true,
+      include_prerelease: false,
+      source: 'mirror',
+      mirror_preset: 'ghfast',
+      custom_mirror_url: 'https://mirror.example.com/',
+    });
+
+    // Up-to-date banner appears when has_update === false
+    expect(screen.getByTestId('about-up-to-date')).toHaveTextContent(/当前已是最新版本/);
+  });
+
+  it('saves dirty mirror updater config before invoking downloadAndApplyUpdate on 一键更新并重启', async () => {
+    const user = userEvent.setup();
+    const callOrder: string[] = [];
+
+    mockIpc.saveAppConfig.mockImplementation(async (cfg: AppConfig) => {
+      callOrder.push('saveAppConfig');
+      return {
+        config: cfg,
+        paths: makePaths(),
+        warnings: [],
+      };
+    });
+    mockIpc.downloadAndApplyUpdate.mockImplementation(async () => {
+      callOrder.push('downloadAndApplyUpdate');
+    });
+
+    useAppStore.setState({
+      availableUpdate: {
+        current_version: '0.3.0-alpha.3',
+        has_update: true,
+        can_auto_apply: true,
+        latest_tag: 'alpha0.4',
+        latest_version: '0.4.0-alpha.4',
+        prerelease: true,
+        published_at: '2026-12-30T08:00:00Z',
+        notes: 'Update from startup check',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+        download_url:
+          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+        sha256: 'b'.repeat(64),
+        size_bytes: 6_815_744,
+        source_used: 'github',
+      },
+    });
+
+    render(<SettingsModal isOpen={true} onClose={vi.fn()} />);
+
+    await user.click(screen.getByRole('tab', { name: /关于/ }));
+    await user.click(screen.getByRole('button', { name: /国内加速镜像/ }));
+    await user.selectOptions(screen.getByLabelText(/镜像预设/), 'ghfast');
+
+    await user.click(screen.getByRole('button', { name: /一键更新并重启/ }));
+
+    await waitFor(() => {
+      expect(mockIpc.downloadAndApplyUpdate).toHaveBeenCalledTimes(1);
+    });
+    expect(callOrder).toEqual(['saveAppConfig', 'downloadAndApplyUpdate']);
+    const savedCfg = mockIpc.saveAppConfig.mock.calls[0][0] as AppConfig;
+    expect(savedCfg.updater.source).toBe('mirror');
+    expect(savedCfg.updater.mirror_preset).toBe('ghfast');
+  });
+
+  it('rejects malformed custom HTTPS mirror URLs (empty host, slash-only, whitespace) and guards Escape when overlay modals are open', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+
+    useAppStore.setState({
+      availableUpdate: {
+        current_version: '0.3.0-alpha.3',
+        has_update: true,
+        can_auto_apply: true,
+        latest_tag: 'alpha0.4',
+        latest_version: '0.4.0-alpha.4',
+        prerelease: true,
+        published_at: '2026-12-30T08:00:00Z',
+        notes: 'Notes',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+        download_url:
+          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+        sha256: 'c'.repeat(64),
+        size_bytes: 6_815_744,
+        source_used: 'github',
+      },
+    });
+
+    render(<SettingsModal isOpen={true} onClose={onClose} />);
+
+    // Escape must NOT close SettingsModal while PubgReplayAlertModal or CloseConfirmModal is open
+    act(() => {
+      useAppStore.setState({ pubgReplayModalOpen: true });
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => {
+      useAppStore.setState({ pubgReplayModalOpen: false, closeConfirmOpen: true });
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+
+    act(() => {
+      useAppStore.setState({ closeConfirmOpen: false });
+    });
+
+    // Switch to 关于 -> 国内加速镜像 -> 自定义前缀
+    await user.click(screen.getByRole('tab', { name: /关于/ }));
+    await user.click(screen.getByRole('button', { name: /国内加速镜像/ }));
+    await user.selectOptions(screen.getByLabelText(/镜像预设/), 'custom');
+    const customInput = screen.getByLabelText(/自定义 HTTPS 镜像前缀/);
+
+    for (const invalidUrl of ['https://', 'https:///', 'https://mirror.example.com/ bad']) {
+      fireEvent.change(customInput, { target: { value: invalidUrl } });
+      await user.click(screen.getByRole('button', { name: /检查更新/ }));
+      await user.click(screen.getByRole('button', { name: /一键更新并重启/ }));
+      await user.click(screen.getByRole('button', { name: /保存设置/ }));
+    }
+
+    expect(mockIpc.saveAppConfig).not.toHaveBeenCalled();
+    expect(mockIpc.checkForUpdates).not.toHaveBeenCalled();
+    expect(mockIpc.downloadAndApplyUpdate).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent(/不能包含空白字符/);
+
+    // Escape closes SettingsModal normally once overlay modals are closed
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('MontageView', () => {
@@ -955,6 +1386,7 @@ describe('MontageView', () => {
           trim_end_sec: 53,
         },
       ],
+      audio_mode: 'all',
     });
   });
 });

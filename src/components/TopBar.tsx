@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Pin, Upload } from 'lucide-react';
-import { ipc } from '@/lib/ipc';
+import { AlertCircle, CheckCircle2, Upload } from 'lucide-react';
 import { formatMatchClock } from '@/lib/timelineMath';
 import { useAppStore } from '@/store/useAppStore';
 import type { ObsConnectionState, UploadJobState } from '@/types/ipc';
@@ -142,14 +141,15 @@ function getUploadPillMeta(
 export function TopBar() {
   const appDisplayVersion = useAppStore((s) => s.appDisplayVersion);
   const config = useAppStore((s) => s.config);
+  const pubgRunning = useAppStore((s) => s.pubgRunning);
   const storageStats = useAppStore((s) => s.storageStats);
   const obsState = useAppStore((s) => s.obsState);
   const uploadJobs = useAppStore((s) => s.uploadJobs);
+  const refreshPubgStatus = useAppStore((s) => s.refreshPubgStatus);
   const toggleManualRecording = useAppStore((s) => s.toggleManualRecording);
   const openUploadModal = useAppStore((s) => s.openUploadModal);
-  const pushToast = useAppStore((s) => s.pushToast);
 
-  const [marking, setMarking] = useState(false);
+  const [checkingPubg, setCheckingPubg] = useState(false);
   const [elapsedSec, setElapsedSec] = useState(0);
 
   const isRecording = obsState.state === 'recording';
@@ -175,25 +175,13 @@ export function TopBar() {
   const obsMeta = getObsPillMeta(obsState);
   const uploadPill = getUploadPillMeta(uploadJobs);
 
-  const handleManualMarkClick = async () => {
-    if (!isRecording) {
-      pushToast('info', `当前未在录制中，请先启动 PUBG 或点击 OBS 开始录制后再按 ${hotkey}`);
-      return;
-    }
-    if (marking) return;
-    setMarking(true);
+  const handleRefreshPubgStatus = async () => {
+    if (checkingPubg) return;
+    setCheckingPubg(true);
     try {
-      await ipc.triggerManualMark();
-    } catch (err) {
-      const message =
-        err instanceof Error && err.message
-          ? err.message
-          : typeof err === 'string' && err
-            ? err
-            : '触发手动标记失败';
-      pushToast('error', message);
+      await Promise.resolve(refreshPubgStatus());
     } finally {
-      setMarking(false);
+      setCheckingPubg(false);
     }
   };
 
@@ -203,7 +191,7 @@ export function TopBar() {
 
   return (
     <header className="h-[44px] shrink-0 bg-[#14171F] border-b border-white/[0.08] px-3.5 flex items-center justify-between gap-4 select-none">
-      {/* Left: Brand monogram + name + version + manual mark pill */}
+      {/* Left: Brand monogram + name + version + PUBG process status pill */}
       <div className="flex items-center gap-2.5 min-w-0">
         <div className="flex items-center gap-2 shrink-0">
           <svg
@@ -233,25 +221,30 @@ export function TopBar() {
 
         <button
           type="button"
-          onClick={() => void handleManualMarkClick()}
-          disabled={marking}
-          title={
-            isRecording
-              ? `点击或按全局热键 ${hotkey} 手动标记精彩/下饭瞬间`
-              : `录制中可按 ${hotkey} 或点击此处手动标记`
-          }
+          data-testid="topbar-pubg-status"
+          onClick={() => void handleRefreshPubgStatus()}
+          disabled={checkingPubg}
+          title={`自动监测 TslGame.exe · 局中按 ${hotkey} 可随时手动标记`}
+          aria-label={pubgRunning ? 'PUBG 运行中' : 'PUBG 未运行'}
           className={[
-            'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer shrink-0',
-            isRecording
-              ? 'bg-[#1F2430] hover:bg-[#272D3D] border-[#F5A623]/35 hover:border-[#F5A623]/65 text-slate-200'
-              : 'bg-[#1B1F29] hover:bg-[#222735] border-white/[0.08] text-slate-400 hover:text-slate-200',
+            'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer shrink-0 disabled:opacity-70',
+            pubgRunning
+              ? 'bg-[#22C55E]/10 hover:bg-[#22C55E]/16 border-[#22C55E]/35 text-[#4ADE80]'
+              : 'bg-[#1B1F29] hover:bg-[#232836] border-white/[0.08] text-slate-400 hover:text-slate-200',
           ].join(' ')}
         >
-          <Pin
-            className={`w-3 h-3 ${isRecording ? 'text-[#F5A623]' : 'text-slate-500'}`}
+          <span
             aria-hidden="true"
+            className={[
+              'inline-flex rounded-full h-2 w-2 shrink-0',
+              pubgRunning
+                ? 'bg-[#22C55E] shadow-[0_0_6px_rgba(34,197,94,0.75)]'
+                : 'bg-slate-500',
+            ].join(' ')}
           />
-          <span className="tabular-nums">{hotkey} 手动标记</span>
+          <span className="leading-none">
+            {pubgRunning ? 'PUBG 运行中' : 'PUBG 未运行'}
+          </span>
         </button>
       </div>
 
@@ -299,6 +292,7 @@ export function TopBar() {
 
         <button
           type="button"
+          data-testid="topbar-obs-status"
           onClick={() => void toggleManualRecording()}
           title={obsMeta.title}
           aria-label={obsMeta.label}
