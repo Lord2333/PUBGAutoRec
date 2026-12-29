@@ -23,8 +23,14 @@ use crate::AppError;
 pub const OBS_PROFILE_NAME: &str = "PUBGAutoRec";
 pub const OBS_SCENE_COLLECTION_NAME: &str = "PUBGAutoRec";
 pub const OBS_SCENE_NAME: &str = "PUBGAutoRec";
+/// OBS `encode_dstr`-escaped window identifier (`#` -> `#22`, `:` -> `#3A`)
+/// matching `PUBG: BATTLEGROUNDS` / `UnrealWindow` / `TslGame.exe`.
+pub const PUBG_OBS_WINDOW: &str = "PUBG#3A BATTLEGROUNDS:UnrealWindow:TslGame.exe";
+pub const OBS_GAME_CAPTURE_NAME: &str = "PUBG Game Capture";
+pub const OBS_DISPLAY_CAPTURE_NAME: &str = "PUBG Display Capture";
 pub const OBS_DESKTOP_AUDIO_NAME: &str = "Desktop Audio";
 pub const OBS_MIC_INPUT_NAME: &str = "Mic/Aux";
+pub const OBS_PUBG_AUDIO_NAME: &str = "PUBG Game Audio";
 
 const OBS_WS_RPC_VERSION: u32 = 1;
 const OBS_WS_OP_HELLO: u64 = 0;
@@ -71,6 +77,18 @@ pub enum ObsConnectionState {
     Connecting,
     Idle,
     Recording { started_at_utc_ms: i64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsAudioDevice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObsAudioDevices {
+    pub desktop: Vec<ObsAudioDevice>,
+    pub mic: Vec<ObsAudioDevice>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +170,8 @@ pub fn obs_launch_args() -> &'static [&'static str] {
 
 /// Renders the OBS profile `basic.ini` with dynamic display/output resolution,
 /// FPS, selected hardware encoder, MP4 format, cache output path, `keyint_sec=1`,
-/// and Track 1 audio mixing.
+/// and multi-track AAC audio (`RecTracks=7` by default, or `15` when Track 4
+/// PUBG-only audio capture is enabled).
 pub fn render_basic_ini(
     display: DisplaySize,
     config: &AppConfig,
@@ -173,6 +192,11 @@ pub fn render_basic_ini(
     let fps = config.record_fps.max(1);
     let encoder_id = encoder.as_obs_id();
     let normalized_cache = cache_dir.to_string_lossy().replace('\\', "/");
+    let rec_tracks: u8 = if config.capture_pubg_audio_track {
+        15
+    } else {
+        7
+    };
 
     format!(
         "[General]\n\
@@ -209,9 +233,15 @@ RecFilePath={normalized_cache}\n\
 FilePath={normalized_cache}\n\
 RecFormat2=mp4\n\
 RecEncoder={encoder_id}\n\
-RecTracks=1\n\
+RecTracks={rec_tracks}\n\
 Track1Bitrate=192\n\
-Track1Name=PUBGAutoRec Track 1\n\
+Track2Bitrate=192\n\
+Track3Bitrate=192\n\
+Track4Bitrate=192\n\
+Track1Name=FullMix\n\
+Track2Name=DesktopOnly\n\
+Track3Name=MicOnly\n\
+Track4Name=GameOnly\n\
 RecSplitFile=false\n\
 keyint_sec=1\n"
     )
@@ -252,33 +282,201 @@ fn render_record_encoder_json(encoder: ObsEncoder) -> String {
     serde_json::to_string_pretty(&payload).expect("static encoder JSON serialization cannot fail")
 }
 
-/// Renders a valid OBS Studio 30.2.3 scene collection JSON containing either
-/// `game_capture` targeting `TslGame.exe` (`CaptureMode::Game`) or
-/// `monitor_capture` (`CaptureMode::Display`), along with `wasapi_output_capture`
-/// (Desktop Audio) and `wasapi_input_capture` (Mic/Aux) both routed to Track 1.
-pub fn render_scene_json(capture_mode: CaptureMode) -> String {
-    let (video_source_name, video_source_id, video_settings) = match capture_mode {
-        CaptureMode::Game => (
-            "PUBG Game Capture",
-            "game_capture",
-            json!({
-                "capture_mode": "window",
-                "window": "PUBG: BATTLEGROUNDS:UnrealWindow:TslGame.exe",
+/// Renders a valid OBS Studio 30.2.3 scene collection JSON containing BOTH
+/// `PUBG Game Capture` (`game_capture`, using `PUBG_OBS_WINDOW` with `#3A`
+/// colon escaping) and `PUBG Display Capture` (`monitor_capture`) with
+/// canvas-fitted `bounds_type: 2` (`OBS_BOUNDS_SCALE_INNER`) and visibility
+/// matching `config.capture_mode`, plus multi-track audio sources:
+/// - `Desktop Audio` (`mixers: 3`, Track 1 + Track 2)
+/// - `Mic/Aux` (`mixers: 5`, Track 1 + Track 3)
+/// - Optional `PUBG Game Audio` (`wasapi_process_output_capture`, `mixers: 8`,
+///   Track 4 ONLY so it never doubles into Track 1) when `config.capture_pubg_audio_track`
+///   is enabled.
+pub fn render_scene_json(display: DisplaySize, config: &AppConfig) -> String {
+    let base_cx = if display.width == 0 {
+        1920
+    } else {
+        round_to_even(display.width as f64)
+    };
+    let base_cy = if display.height == 0 {
+        1080
+    } else {
+        round_to_even(display.height as f64)
+    };
+
+    let game_capture_mode = match config.capture_mode {
+        CaptureMode::GameFullscreen => "any_fullscreen",
+        CaptureMode::Game | CaptureMode::Display => "window",
+    };
+    let game_visible = matches!(
+        config.capture_mode,
+        CaptureMode::Game | CaptureMode::GameFullscreen
+    );
+    let display_visible = matches!(config.capture_mode, CaptureMode::Display);
+
+    let desktop_device_id = if config.desktop_audio_device_id.trim().is_empty() {
+        "default"
+    } else {
+        config.desktop_audio_device_id.as_str()
+    };
+    let mic_device_id = if config.mic_audio_device_id.trim().is_empty() {
+        "default"
+    } else {
+        config.mic_audio_device_id.as_str()
+    };
+
+    let mut sources = vec![
+        json!({
+            "name": OBS_GAME_CAPTURE_NAME,
+            "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000001",
+            "id": "game_capture",
+            "versioned_id": "game_capture",
+            "enabled": true,
+            "muted": false,
+            "mixers": 0,
+            "settings": {
+                "capture_mode": game_capture_mode,
+                "window": PUBG_OBS_WINDOW,
                 "priority": 2,
                 "capture_cursor": true,
                 "anti_cheat_hook": true,
                 "hook_rate": 2
-            }),
-        ),
-        CaptureMode::Display => (
-            "PUBG Display Capture",
-            "monitor_capture",
-            json!({
+            }
+        }),
+        json!({
+            "name": OBS_DISPLAY_CAPTURE_NAME,
+            "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000004",
+            "id": "monitor_capture",
+            "versioned_id": "monitor_capture",
+            "enabled": true,
+            "muted": false,
+            "mixers": 0,
+            "settings": {
                 "method": 0,
+                "monitor": 0,
                 "capture_cursor": true
-            }),
-        ),
-    };
+            }
+        }),
+        json!({
+            "name": OBS_DESKTOP_AUDIO_NAME,
+            "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000002",
+            "id": "wasapi_output_capture",
+            "versioned_id": "wasapi_output_capture",
+            "enabled": true,
+            "muted": false,
+            "mixers": 3,
+            "volume": 1.0,
+            "settings": {
+                "device_id": desktop_device_id,
+                "use_device_timing": false
+            }
+        }),
+        json!({
+            "name": OBS_MIC_INPUT_NAME,
+            "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000003",
+            "id": "wasapi_input_capture",
+            "versioned_id": "wasapi_input_capture",
+            "enabled": true,
+            "muted": !config.record_mic,
+            "mixers": 5,
+            "volume": 1.0,
+            "settings": {
+                "device_id": mic_device_id,
+                "use_device_timing": false
+            }
+        }),
+    ];
+
+    let mut items = vec![
+        json!({
+            "id": 1,
+            "name": OBS_GAME_CAPTURE_NAME,
+            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000001",
+            "visible": game_visible,
+            "locked": false,
+            "rot": 0.0,
+            "pos": { "x": 0.0, "y": 0.0 },
+            "scale": { "x": 1.0, "y": 1.0 },
+            "align": 5,
+            "bounds_type": 2,
+            "bounds_align": 0,
+            "bounds": { "x": base_cx as f64, "y": base_cy as f64 },
+            "crop_left": 0,
+            "crop_top": 0,
+            "crop_right": 0,
+            "crop_bottom": 0
+        }),
+        json!({
+            "id": 2,
+            "name": OBS_DISPLAY_CAPTURE_NAME,
+            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000004",
+            "visible": display_visible,
+            "locked": false,
+            "rot": 0.0,
+            "pos": { "x": 0.0, "y": 0.0 },
+            "scale": { "x": 1.0, "y": 1.0 },
+            "align": 5,
+            "bounds_type": 2,
+            "bounds_align": 0,
+            "bounds": { "x": base_cx as f64, "y": base_cy as f64 },
+            "crop_left": 0,
+            "crop_top": 0,
+            "crop_right": 0,
+            "crop_bottom": 0
+        }),
+        json!({
+            "id": 3,
+            "name": OBS_DESKTOP_AUDIO_NAME,
+            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000002",
+            "visible": true,
+            "locked": false
+        }),
+        json!({
+            "id": 4,
+            "name": OBS_MIC_INPUT_NAME,
+            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000003",
+            "visible": true,
+            "locked": false
+        }),
+    ];
+
+    if config.capture_pubg_audio_track {
+        sources.push(json!({
+            "name": OBS_PUBG_AUDIO_NAME,
+            "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000005",
+            "id": "wasapi_process_output_capture",
+            "versioned_id": "wasapi_process_output_capture",
+            "enabled": true,
+            "muted": false,
+            "mixers": 8,
+            "volume": 1.0,
+            "settings": {
+                "window": PUBG_OBS_WINDOW,
+                "priority": 2
+            }
+        }));
+        items.push(json!({
+            "id": 5,
+            "name": OBS_PUBG_AUDIO_NAME,
+            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000005",
+            "visible": true,
+            "locked": false
+        }));
+    }
+
+    let id_counter = items.len() as u32;
+    sources.push(json!({
+        "name": OBS_SCENE_NAME,
+        "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000000",
+        "id": "scene",
+        "versioned_id": "scene",
+        "enabled": true,
+        "settings": {
+            "id_counter": id_counter,
+            "custom_size": false,
+            "items": items
+        }
+    }));
 
     let scene = json!({
         "name": OBS_SCENE_COLLECTION_NAME,
@@ -290,85 +488,82 @@ pub fn render_scene_json(capture_mode: CaptureMode) -> String {
         "current_transition": "Cut",
         "transition_duration": 0,
         "transitions": [],
-        "sources": [
-            {
-                "name": video_source_name,
-                "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000001",
-                "id": video_source_id,
-                "versioned_id": video_source_id,
-                "enabled": true,
-                "muted": false,
-                "mixers": 0,
-                "settings": video_settings
-            },
-            {
-                "name": OBS_DESKTOP_AUDIO_NAME,
-                "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000002",
-                "id": "wasapi_output_capture",
-                "versioned_id": "wasapi_output_capture",
-                "enabled": true,
-                "muted": false,
-                "mixers": 1,
-                "volume": 1.0,
-                "settings": {
-                    "device_id": "default",
-                    "use_device_timing": false
-                }
-            },
-            {
-                "name": OBS_MIC_INPUT_NAME,
-                "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000003",
-                "id": "wasapi_input_capture",
-                "versioned_id": "wasapi_input_capture",
-                "enabled": true,
-                "muted": false,
-                "mixers": 1,
-                "volume": 1.0,
-                "settings": {
-                    "device_id": "default",
-                    "use_device_timing": false
-                }
-            },
-            {
-                "name": OBS_SCENE_NAME,
-                "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000000",
-                "id": "scene",
-                "versioned_id": "scene",
-                "enabled": true,
-                "settings": {
-                    "id_counter": 3,
-                    "custom_size": false,
-                    "items": [
-                        {
-                            "id": 1,
-                            "name": video_source_name,
-                            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000001",
-                            "visible": true,
-                            "locked": false,
-                            "pos": { "x": 0.0, "y": 0.0 },
-                            "scale": { "x": 1.0, "y": 1.0 }
-                        },
-                        {
-                            "id": 2,
-                            "name": OBS_DESKTOP_AUDIO_NAME,
-                            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000002",
-                            "visible": true,
-                            "locked": false
-                        },
-                        {
-                            "id": 3,
-                            "name": OBS_MIC_INPUT_NAME,
-                            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000003",
-                            "visible": true,
-                            "locked": false
-                        }
-                    ]
-                }
-            }
-        ]
+        "sources": sources
     });
 
     serde_json::to_string_pretty(&scene).expect("static OBS scene JSON serialization cannot fail")
+}
+
+/// Returns `true` only when structural OBS parameters changed that require
+/// rewriting `basic.ini` / `PUBGAutoRec.json` / `obs-websocket/config.json`
+/// and restarting a managed portable OBS instance.
+///
+/// Hot WebSocket settings (`capture_mode`, `desktop_audio_device_id`,
+/// `mic_audio_device_id`, `record_mic`, `cache_dir`) apply live without
+/// restarting OBS.
+pub fn obs_config_requires_restart(prev: &AppConfig, next: &AppConfig) -> bool {
+    prev.record_resolution != next.record_resolution
+        || prev.record_fps != next.record_fps
+        || prev.capture_pubg_audio_track != next.capture_pubg_audio_track
+        || prev.obs_ws_port != next.obs_ws_port
+        || prev.obs_ws_password != next.obs_ws_password
+}
+
+/// Parses an obs-websocket v5 `GetInputPropertiesListPropertyItems` response
+/// payload into a deduplicated list of enabled [`ObsAudioDevice`] entries.
+pub fn parse_obs_property_items(payload: &Value) -> Vec<ObsAudioDevice> {
+    let Some(items) = payload.get("propertyItems").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+
+    let mut devices = Vec::new();
+    for item in items {
+        if item.get("itemEnabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let Some(id) = item
+            .get("itemValue")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
+        if devices
+            .iter()
+            .any(|existing: &ObsAudioDevice| existing.id == id)
+        {
+            continue;
+        }
+        let name = item
+            .get("itemName")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id);
+        devices.push(ObsAudioDevice {
+            id: id.to_string(),
+            name: name.to_string(),
+        });
+    }
+    devices
+}
+
+/// Validates a persisted WASAPI device ID against the devices currently
+/// enumerated by OBS.
+///
+/// Returns `(resolved_id, fell_back)`:
+/// - `"default"` or empty IDs resolve to `("default", false)`.
+/// - When `available` is non-empty and does not contain `saved_id` (e.g., after
+///   switching netcafe PCs), falls back to `("default", true)`.
+/// - Otherwise preserves `saved_id` with `fell_back = false`.
+pub fn resolve_fallback_device_id(saved_id: &str, available: &[ObsAudioDevice]) -> (String, bool) {
+    if saved_id.trim().is_empty() || saved_id == "default" {
+        return ("default".to_string(), false);
+    }
+    if available.is_empty() || available.iter().any(|dev| dev.id == saved_id) {
+        return (saved_id.to_string(), false);
+    }
+    ("default".to_string(), true)
 }
 
 fn render_global_ini() -> String {
@@ -434,6 +629,9 @@ fn write_file_atomic(target: &Path, contents: &str) -> Result<(), AppError> {
 /// - `config/obs-studio/basic/profiles/PUBGAutoRec/recordEncoder.json`
 /// - `config/obs-studio/basic/scenes/PUBGAutoRec.json`
 /// - `config/obs-studio/plugin_config/obs-websocket/config.json`
+///
+/// Callers must only invoke this when managed portable OBS is NOT running so
+/// OBS does not overwrite disk files on exit.
 pub fn sync_obs_portable_config(
     obs_root: &Path,
     display: DisplaySize,
@@ -468,7 +666,7 @@ pub fn sync_obs_portable_config(
         .join("basic")
         .join("scenes")
         .join(format!("{OBS_SCENE_COLLECTION_NAME}.json"));
-    write_file_atomic(&scene_path, &render_scene_json(config.capture_mode))?;
+    write_file_atomic(&scene_path, &render_scene_json(display, config))?;
 
     let ws_cfg_path = obs_cfg_root
         .join("plugin_config")
@@ -485,16 +683,16 @@ pub fn sync_obs_portable_config(
 /// Spawns portable `obs64.exe` with `obs_launch_args()` on Windows if the
 /// binary is present under `<obs_root>/bin/64bit/obs64.exe` (or
 /// `<obs_root>/obs-portable/bin/64bit/obs64.exe`).
-/// Returns `Ok(true)` if spawned, or `Ok(false)` gracefully on non-Windows or
-/// when the binary is absent.
-pub fn ensure_obs_running(obs_root: &Path) -> Result<bool, AppError> {
-    #[cfg(not(target_os = "windows"))]
+/// Returns `Ok(Some(pid))` if spawned so callers can track managed ownership,
+/// or `Ok(None)` gracefully on non-Windows or when the binary is absent.
+pub fn ensure_obs_running(obs_root: &Path) -> Result<Option<u32>, AppError> {
+    #[cfg(not(windows))]
     {
         let _ = obs_root;
-        Ok(false)
+        Ok(None)
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -515,7 +713,7 @@ pub fn ensure_obs_running(obs_root: &Path) -> Result<bool, AppError> {
                 "Portable OBS executable not found under {}",
                 obs_root.display()
             );
-            return Ok(false);
+            return Ok(None);
         };
 
         let mut cmd = std::process::Command::new(&exe_path);
@@ -528,14 +726,100 @@ pub fn ensure_obs_running(obs_root: &Path) -> Result<bool, AppError> {
             cmd.current_dir(parent);
         }
 
-        cmd.spawn().map_err(|e| {
+        let child = cmd.spawn().map_err(|e| {
             AppError::Obs(format!(
                 "Failed to spawn portable OBS at {}: {e}",
                 exe_path.display()
             ))
         })?;
 
-        Ok(true)
+        Ok(Some(child.id()))
+    }
+}
+
+/// Requests a graceful exit of a managed portable OBS process by posting
+/// `WM_CLOSE` to all top-level windows belonging to `pid` and waiting up to
+/// `wait_timeout` for process termination on Windows.
+///
+/// Returns `true` if the managed process exited within `wait_timeout`, or
+/// `false` on non-Windows, invalid PID, or timeout. Callers must ONLY invoke
+/// this for PIDs spawned by [`ensure_obs_running`] (never external user OBS).
+pub fn terminate_managed_obs(pid: u32, wait_timeout: Duration) -> bool {
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, wait_timeout);
+        false
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, BOOL, FALSE, HWND, LPARAM, TRUE, WAIT_OBJECT_0,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        };
+
+        if pid == 0 {
+            return false;
+        }
+
+        struct EnumContext {
+            target_pid: u32,
+            posted_count: u32,
+        }
+
+        unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            if lparam == 0 {
+                return TRUE;
+            }
+            let ctx = &mut *(lparam as *mut EnumContext);
+            let mut window_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+            if window_pid == ctx.target_pid && PostMessageW(hwnd, WM_CLOSE, 0, 0) != FALSE {
+                ctx.posted_count += 1;
+            }
+            TRUE
+        }
+
+        // SAFETY: OpenProcess with PROCESS_SYNCHRONIZE acquires a waitable handle before
+        // posting WM_CLOSE, avoiding PID-reuse races and observing fast exits cleanly.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, FALSE, pid) };
+        if handle.is_null() {
+            return false;
+        }
+
+        let mut ctx = EnumContext {
+            target_pid: pid,
+            posted_count: 0,
+        };
+        // SAFETY: `ctx` remains valid on the stack for the full synchronous EnumWindows call.
+        unsafe {
+            EnumWindows(
+                Some(enum_windows_proc),
+                std::ptr::from_mut(&mut ctx) as LPARAM,
+            );
+        }
+
+        let timeout_ms = u32::try_from(wait_timeout.as_millis())
+            .unwrap_or(u32::MAX - 1)
+            .min(u32::MAX - 1);
+        // SAFETY: `handle` is a valid non-null process handle with PROCESS_SYNCHRONIZE access.
+        let wait_result = if ctx.posted_count > 0 {
+            unsafe { WaitForSingleObject(handle, timeout_ms) }
+        } else {
+            unsafe { WaitForSingleObject(handle, 0) }
+        };
+
+        // SAFETY: `handle` was opened above and is closed exactly once here.
+        unsafe {
+            CloseHandle(handle);
+        }
+
+        wait_result == WAIT_OBJECT_0
     }
 }
 
@@ -560,6 +844,10 @@ pub trait ObsClient: Send + Sync {
     async fn start_record(&self) -> Result<i64, AppError>;
     async fn stop_record(&self) -> Result<PathBuf, AppError>;
     async fn is_recording(&self) -> Result<bool, AppError>;
+    async fn current_scene_collection(&self) -> Result<String, AppError>;
+    async fn list_audio_devices(&self) -> Result<ObsAudioDevices, AppError>;
+    async fn set_audio_device(&self, input_name: &str, device_id: &str) -> Result<(), AppError>;
+    async fn apply_capture_mode(&self, mode: CaptureMode) -> Result<(), AppError>;
 }
 
 #[derive(Default)]
@@ -591,9 +879,8 @@ impl Drop for ObsWsClient {
 
 async fn read_handshake_json<S>(ws: &mut S) -> Result<Value, AppError>
 where
-    S: futures_util::Stream<
-            Item = Result<Message, tokio_tungstenite::tungstenite::Error>,
-        > + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
+    S: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error>
         + Unpin,
 {
     tokio::time::timeout(WS_CONNECT_TIMEOUT, async {
@@ -890,6 +1177,47 @@ impl ObsWsClient {
             }
         }
     }
+
+    async fn get_scene_item_id(
+        &self,
+        scene_name: &str,
+        source_name: &str,
+    ) -> Result<i64, AppError> {
+        let data = self
+            .send_request(
+                "GetSceneItemId",
+                Some(json!({
+                    "sceneName": scene_name,
+                    "sourceName": source_name
+                })),
+            )
+            .await?;
+        data.get("sceneItemId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                AppError::Obs(format!(
+                    "OBS GetSceneItemId response missing sceneItemId for '{source_name}' in '{scene_name}'"
+                ))
+            })
+    }
+
+    async fn set_scene_item_enabled(
+        &self,
+        scene_name: &str,
+        scene_item_id: i64,
+        enabled: bool,
+    ) -> Result<(), AppError> {
+        self.send_request(
+            "SetSceneItemEnabled",
+            Some(json!({
+                "sceneName": scene_name,
+                "sceneItemId": scene_item_id,
+                "sceneItemEnabled": enabled
+            })),
+        )
+        .await?;
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -988,6 +1316,132 @@ impl ObsClient for ObsWsClient {
             .ok_or_else(|| {
                 AppError::Obs("OBS GetRecordStatus response missing outputActive".to_string())
             })
+    }
+
+    async fn current_scene_collection(&self) -> Result<String, AppError> {
+        let data = self.send_request("GetSceneCollectionList", None).await?;
+        data.get("currentSceneCollectionName")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                AppError::Obs(
+                    "OBS GetSceneCollectionList response missing currentSceneCollectionName"
+                        .to_string(),
+                )
+            })
+    }
+
+    async fn list_audio_devices(&self) -> Result<ObsAudioDevices, AppError> {
+        let desktop_res = self
+            .send_request(
+                "GetInputPropertiesListPropertyItems",
+                Some(json!({
+                    "inputName": OBS_DESKTOP_AUDIO_NAME,
+                    "propertyName": "device_id"
+                })),
+            )
+            .await;
+        let mic_res = self
+            .send_request(
+                "GetInputPropertiesListPropertyItems",
+                Some(json!({
+                    "inputName": OBS_MIC_INPUT_NAME,
+                    "propertyName": "device_id"
+                })),
+            )
+            .await;
+
+        match (desktop_res, mic_res) {
+            (Ok(desktop_val), Ok(mic_val)) => Ok(ObsAudioDevices {
+                desktop: parse_obs_property_items(&desktop_val),
+                mic: parse_obs_property_items(&mic_val),
+            }),
+            (Ok(desktop_val), Err(err)) => {
+                tracing::warn!(
+                    "Failed to enumerate OBS audio devices for '{}': {err}",
+                    OBS_MIC_INPUT_NAME
+                );
+                Ok(ObsAudioDevices {
+                    desktop: parse_obs_property_items(&desktop_val),
+                    mic: Vec::new(),
+                })
+            }
+            (Err(err), Ok(mic_val)) => {
+                tracing::warn!(
+                    "Failed to enumerate OBS audio devices for '{}': {err}",
+                    OBS_DESKTOP_AUDIO_NAME
+                );
+                Ok(ObsAudioDevices {
+                    desktop: Vec::new(),
+                    mic: parse_obs_property_items(&mic_val),
+                })
+            }
+            (Err(desktop_err), Err(_)) => Err(desktop_err),
+        }
+    }
+
+    async fn set_audio_device(&self, input_name: &str, device_id: &str) -> Result<(), AppError> {
+        let effective_device_id = if device_id.trim().is_empty() {
+            "default"
+        } else {
+            device_id
+        };
+        self.send_request(
+            "SetInputSettings",
+            Some(json!({
+                "inputName": input_name,
+                "inputSettings": {
+                    "device_id": effective_device_id
+                },
+                "overlay": true
+            })),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn apply_capture_mode(&self, mode: CaptureMode) -> Result<(), AppError> {
+        let game_item_id = self
+            .get_scene_item_id(OBS_SCENE_NAME, OBS_GAME_CAPTURE_NAME)
+            .await?;
+        let display_item_id = self
+            .get_scene_item_id(OBS_SCENE_NAME, OBS_DISPLAY_CAPTURE_NAME)
+            .await?;
+
+        match mode {
+            CaptureMode::Game | CaptureMode::GameFullscreen => {
+                let capture_mode_str = match mode {
+                    CaptureMode::Game => "window",
+                    CaptureMode::GameFullscreen => "any_fullscreen",
+                    CaptureMode::Display => unreachable!(),
+                };
+                self.send_request(
+                    "SetInputSettings",
+                    Some(json!({
+                        "inputName": OBS_GAME_CAPTURE_NAME,
+                        "inputSettings": {
+                            "capture_mode": capture_mode_str,
+                            "window": PUBG_OBS_WINDOW,
+                            "priority": 2,
+                            "anti_cheat_hook": true
+                        },
+                        "overlay": true
+                    })),
+                )
+                .await?;
+                self.set_scene_item_enabled(OBS_SCENE_NAME, game_item_id, true)
+                    .await?;
+                self.set_scene_item_enabled(OBS_SCENE_NAME, display_item_id, false)
+                    .await?;
+            }
+            CaptureMode::Display => {
+                self.set_scene_item_enabled(OBS_SCENE_NAME, game_item_id, false)
+                    .await?;
+                self.set_scene_item_enabled(OBS_SCENE_NAME, display_item_id, true)
+                    .await?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1103,16 +1557,12 @@ mod tests {
 
     #[test]
     fn renders_basic_ini_with_1s_keyint_and_scene_json_for_game_vs_display() {
-        let cfg = AppConfig::default();
-        let ini = render_basic_ini(
-            DisplaySize {
-                width: 2560,
-                height: 1440,
-            },
-            &cfg,
-            ObsEncoder::JimNvenc,
-            Path::new("D:/cache"),
-        );
+        let mut cfg = AppConfig::default();
+        let display = DisplaySize {
+            width: 2560,
+            height: 1440,
+        };
+        let ini = render_basic_ini(display, &cfg, ObsEncoder::JimNvenc, Path::new("D:/cache"));
         assert!(ini.contains("BaseCX=2560"));
         assert!(ini.contains("BaseCY=1440"));
         assert!(ini.contains("OutputCX=1920"));
@@ -1122,11 +1572,11 @@ mod tests {
         assert!(ini.contains("RecFormat2=mp4"));
         assert!(ini.contains("FilePath=D:/cache"));
         assert!(ini.contains("keyint_sec=1"));
-        assert!(ini.contains("RecTracks=1") && ini.contains("TrackIndex=1"));
+        assert!(ini.contains("RecTracks=7") && ini.contains("TrackIndex=1"));
         assert!(!ini.contains("faststart"));
 
-        let game_scene = render_scene_json(CaptureMode::Game);
-        assert!(game_scene.contains("\"game_capture\"") && game_scene.contains("TslGame.exe"));
+        let game_scene = render_scene_json(display, &cfg);
+        assert!(game_scene.contains("\"game_capture\"") && game_scene.contains(PUBG_OBS_WINDOW));
         let game_val: Value = serde_json::from_str(&game_scene).expect("valid game scene JSON");
         assert_eq!(game_val["current_transition"], "Cut");
         assert_eq!(game_val["transition_duration"], 0);
@@ -1140,22 +1590,69 @@ mod tests {
             .iter()
             .find(|s| s["id"] == "wasapi_input_capture")
             .expect("mic audio source");
-        assert_eq!(desktop["mixers"], 1);
-        assert_eq!(mic["mixers"], 1);
+        assert_eq!(desktop["mixers"], 3);
+        assert_eq!(mic["mixers"], 5);
         assert_eq!(mic["name"], OBS_MIC_INPUT_NAME);
+        assert!(
+            !sources.iter().any(|s| s["name"] == OBS_PUBG_AUDIO_NAME),
+            "Track 4 PUBG Game Audio must be omitted when capture_pubg_audio_track is false"
+        );
+        let scene = sources
+            .iter()
+            .find(|s| s["name"] == OBS_SCENE_NAME)
+            .expect("scene");
+        let items = scene["settings"]["items"].as_array().expect("scene items");
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i["name"] == OBS_GAME_CAPTURE_NAME)
+                .unwrap()["visible"],
+            true
+        );
+        assert_eq!(
+            items
+                .iter()
+                .find(|i| i["name"] == OBS_DISPLAY_CAPTURE_NAME)
+                .unwrap()["visible"],
+            false
+        );
 
-        let disp_scene = render_scene_json(CaptureMode::Display);
-        assert!(disp_scene.contains("\"monitor_capture\""));
-        assert!(!disp_scene.contains("\"game_capture\""));
+        cfg.capture_mode = CaptureMode::Display;
+        let disp_scene = render_scene_json(display, &cfg);
         let disp_val: Value = serde_json::from_str(&disp_scene).expect("valid display scene JSON");
         assert_eq!(disp_val["current_transition"], "Cut");
         assert_eq!(disp_val["transition_duration"], 0);
         assert_eq!(disp_val["transitions"], json!([]));
-        assert!(disp_val["sources"]
-            .as_array()
-            .unwrap()
+        let disp_sources = disp_val["sources"].as_array().unwrap();
+        assert!(disp_sources
             .iter()
-            .any(|s| s["id"] == "wasapi_output_capture" && s["mixers"] == 1));
+            .any(|s| s["id"] == "monitor_capture" && s["name"] == OBS_DISPLAY_CAPTURE_NAME));
+        assert!(disp_sources
+            .iter()
+            .any(|s| s["id"] == "game_capture" && s["name"] == OBS_GAME_CAPTURE_NAME));
+        assert!(disp_sources
+            .iter()
+            .any(|s| s["id"] == "wasapi_output_capture" && s["mixers"] == 3));
+        let disp_items = disp_sources
+            .iter()
+            .find(|s| s["name"] == OBS_SCENE_NAME)
+            .unwrap()["settings"]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            disp_items
+                .iter()
+                .find(|i| i["name"] == OBS_GAME_CAPTURE_NAME)
+                .unwrap()["visible"],
+            false
+        );
+        assert_eq!(
+            disp_items
+                .iter()
+                .find(|i| i["name"] == OBS_DISPLAY_CAPTURE_NAME)
+                .unwrap()["visible"],
+            true
+        );
 
         assert_eq!(
             obs_launch_args(),
@@ -1583,8 +2080,9 @@ mod tests {
         assert_eq!(ws_cfg_no_auth["auth_required"], false);
         assert_eq!(ws_cfg_no_auth["server_password"], "");
 
-        // Non-Windows or missing obs64.exe returns Ok(false) gracefully
-        assert!(!ensure_obs_running(&obs_root).unwrap());
+        // Non-Windows or missing obs64.exe returns Ok(None) gracefully
+        assert_eq!(ensure_obs_running(&obs_root).unwrap(), None);
+        assert!(!terminate_managed_obs(0, Duration::from_millis(10)));
     }
 
     #[test]
@@ -1625,5 +2123,597 @@ mod tests {
             serde_json::to_string(&ObsEncoder::ObsX264).unwrap(),
             r#""obs_x264""#
         );
+    }
+
+    #[test]
+    fn render_scene_json_escapes_pubg_colon_sets_bounds_and_multi_track_mixers() {
+        let mut cfg = AppConfig {
+            desktop_audio_device_id: "{0.0.0.00000000}.{desktop-guid}".into(),
+            mic_audio_device_id: "{0.0.1.00000000}.{mic-guid}".into(),
+            capture_pubg_audio_track: true,
+            ..AppConfig::default()
+        };
+        let display = DisplaySize {
+            width: 2560,
+            height: 1440,
+        };
+
+        let raw = render_scene_json(display, &cfg);
+        let doc: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(doc["current_transition"], "Cut");
+        assert_eq!(doc["transition_duration"], 0);
+        assert_eq!(doc["transitions"], json!([]));
+        let sources = doc["sources"].as_array().unwrap();
+
+        let gc = sources
+            .iter()
+            .find(|s| s["name"] == OBS_GAME_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(gc["id"], "game_capture");
+        assert_eq!(gc["settings"]["window"], PUBG_OBS_WINDOW);
+        assert_eq!(gc["settings"]["capture_mode"], "window");
+        assert_eq!(gc["settings"]["priority"], 2);
+        assert_eq!(gc["settings"]["anti_cheat_hook"], true);
+
+        let dc = sources
+            .iter()
+            .find(|s| s["name"] == OBS_DISPLAY_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(dc["id"], "monitor_capture");
+        assert_eq!(dc["settings"]["method"], 0);
+        assert_eq!(dc["settings"]["monitor"], 0);
+
+        let desktop = sources
+            .iter()
+            .find(|s| s["name"] == OBS_DESKTOP_AUDIO_NAME)
+            .unwrap();
+        assert_eq!(desktop["mixers"], 3); // Track 1 + Track 2
+        assert_eq!(
+            desktop["settings"]["device_id"],
+            cfg.desktop_audio_device_id
+        );
+
+        let mic = sources
+            .iter()
+            .find(|s| s["name"] == OBS_MIC_INPUT_NAME)
+            .unwrap();
+        assert_eq!(mic["mixers"], 5); // Track 1 + Track 3
+        assert_eq!(mic["settings"]["device_id"], cfg.mic_audio_device_id);
+
+        let game_audio = sources
+            .iter()
+            .find(|s| s["name"] == OBS_PUBG_AUDIO_NAME)
+            .unwrap();
+        assert_eq!(game_audio["id"], "wasapi_process_output_capture");
+        assert_eq!(game_audio["settings"]["window"], PUBG_OBS_WINDOW);
+        assert_eq!(game_audio["settings"]["priority"], 2);
+        assert_eq!(game_audio["mixers"], 8); // Track 4 ONLY (never Track 1!)
+
+        let scene = sources
+            .iter()
+            .find(|s| s["name"] == OBS_SCENE_NAME)
+            .unwrap();
+        let items = scene["settings"]["items"].as_array().unwrap();
+        let gc_item = items
+            .iter()
+            .find(|i| i["name"] == OBS_GAME_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(gc_item["visible"], true);
+        assert_eq!(gc_item["align"], 5);
+        assert_eq!(gc_item["bounds_type"], 2);
+        assert_eq!(gc_item["bounds_align"], 0);
+        assert_eq!(gc_item["bounds"]["x"], 2560.0);
+        assert_eq!(gc_item["bounds"]["y"], 1440.0);
+
+        let dc_item = items
+            .iter()
+            .find(|i| i["name"] == OBS_DISPLAY_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(dc_item["visible"], false);
+        assert_eq!(dc_item["align"], 5);
+        assert_eq!(dc_item["bounds_type"], 2);
+        assert_eq!(dc_item["bounds_align"], 0);
+        assert_eq!(dc_item["bounds"]["x"], 2560.0);
+        assert_eq!(dc_item["bounds"]["y"], 1440.0);
+
+        assert!(items.iter().any(|i| i["name"] == OBS_PUBG_AUDIO_NAME));
+
+        // GameFullscreen sets game_capture capture_mode to "any_fullscreen" and keeps it visible
+        cfg.capture_mode = CaptureMode::GameFullscreen;
+        let fs_doc: Value = serde_json::from_str(&render_scene_json(display, &cfg)).unwrap();
+        let fs_sources = fs_doc["sources"].as_array().unwrap();
+        let fs_gc = fs_sources
+            .iter()
+            .find(|s| s["name"] == OBS_GAME_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(fs_gc["settings"]["capture_mode"], "any_fullscreen");
+        let fs_scene = fs_sources
+            .iter()
+            .find(|s| s["name"] == OBS_SCENE_NAME)
+            .unwrap();
+        let fs_items = fs_scene["settings"]["items"].as_array().unwrap();
+        assert_eq!(
+            fs_items
+                .iter()
+                .find(|i| i["name"] == OBS_GAME_CAPTURE_NAME)
+                .unwrap()["visible"],
+            true
+        );
+        assert_eq!(
+            fs_items
+                .iter()
+                .find(|i| i["name"] == OBS_DISPLAY_CAPTURE_NAME)
+                .unwrap()["visible"],
+            false
+        );
+    }
+
+    #[test]
+    fn render_basic_ini_sets_rec_tracks_7_or_15_and_tracks_bitrates() {
+        let mut cfg = AppConfig::default();
+        let ini_3 = render_basic_ini(
+            DisplaySize::default(),
+            &cfg,
+            ObsEncoder::JimNvenc,
+            Path::new("./cache"),
+        );
+        assert!(ini_3.contains("RecTracks=7"));
+        assert!(ini_3.contains("Track1Bitrate=192"));
+        assert!(ini_3.contains("Track2Bitrate=192"));
+        assert!(ini_3.contains("Track3Bitrate=192"));
+        assert!(ini_3.contains("Track1Name=FullMix"));
+        assert!(ini_3.contains("Track2Name=DesktopOnly"));
+        assert!(ini_3.contains("Track3Name=MicOnly"));
+        assert!(ini_3.contains("keyint_sec=1"));
+        assert!(!ini_3.contains("faststart"));
+
+        cfg.capture_pubg_audio_track = true;
+        let ini_4 = render_basic_ini(
+            DisplaySize::default(),
+            &cfg,
+            ObsEncoder::JimNvenc,
+            Path::new("./cache"),
+        );
+        assert!(ini_4.contains("RecTracks=15"));
+        assert!(ini_4.contains("Track4Bitrate=192"));
+        assert!(ini_4.contains("Track4Name=GameOnly"));
+        assert!(ini_4.contains("keyint_sec=1"));
+        assert!(!ini_4.contains("faststart"));
+    }
+
+    #[test]
+    fn restart_detection_distinguishes_hot_ws_settings_from_structural_settings() {
+        let a = AppConfig::default();
+
+        // Hot WebSocket parameters must NOT trigger OBS restart
+        let mut hot = a.clone();
+        hot.capture_mode = CaptureMode::Display;
+        hot.desktop_audio_device_id = "dev2".into();
+        hot.mic_audio_device_id = "mic2".into();
+        hot.record_mic = false;
+        hot.cache_dir = "D:/other_cache".into();
+        assert!(!obs_config_requires_restart(&a, &hot));
+
+        // Structural parameters MUST trigger managed OBS restart
+        let mut track4 = a.clone();
+        track4.capture_pubg_audio_track = true;
+        assert!(obs_config_requires_restart(&a, &track4));
+
+        let mut fps_change = a.clone();
+        fps_change.record_fps = 30;
+        assert!(obs_config_requires_restart(&a, &fps_change));
+
+        let mut res_change = a.clone();
+        res_change.record_resolution = RecordResolution::Native;
+        assert!(obs_config_requires_restart(&a, &res_change));
+
+        let mut port_change = a.clone();
+        port_change.obs_ws_port = 44552;
+        assert!(obs_config_requires_restart(&a, &port_change));
+
+        let mut pw_change = a.clone();
+        pw_change.obs_ws_password = "new_secret".into();
+        assert!(obs_config_requires_restart(&a, &pw_change));
+    }
+
+    #[test]
+    fn parse_obs_audio_property_items_and_fallback_missing_device_id() {
+        let payload = json!({
+            "propertyItems": [
+                { "itemName": "Default", "itemValue": "default" },
+                { "itemName": "Voicemeeter Input (VB-Audio)", "itemValue": "{guid-vm}", "itemEnabled": true },
+                { "itemName": "Voicemeeter Input Duplicate", "itemValue": "{guid-vm}" },
+                { "itemName": "Disconnected Headset", "itemValue": "{guid-off}", "itemEnabled": false },
+                { "itemName": "Empty Value", "itemValue": "" }
+            ]
+        });
+        let devices = parse_obs_property_items(&payload);
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].id, "default");
+        assert_eq!(devices[0].name, "Default");
+        assert_eq!(devices[1].id, "{guid-vm}");
+        assert_eq!(devices[1].name, "Voicemeeter Input (VB-Audio)");
+
+        assert_eq!(
+            resolve_fallback_device_id("default", &devices),
+            ("default".into(), false)
+        );
+        assert_eq!(
+            resolve_fallback_device_id("", &devices),
+            ("default".into(), false)
+        );
+        assert_eq!(
+            resolve_fallback_device_id("{guid-vm}", &devices),
+            ("{guid-vm}".into(), false)
+        );
+        assert_eq!(
+            resolve_fallback_device_id("{gone-netcafe-id}", &devices),
+            ("default".into(), true)
+        );
+        assert_eq!(
+            resolve_fallback_device_id("{guid-vm}", &[]),
+            ("{guid-vm}".into(), false)
+        );
+    }
+
+    #[test]
+    fn scene_template_json_matches_alpha03_obs_contract() {
+        let template_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../obs-templates/scene-template.json");
+        let raw =
+            fs::read_to_string(&template_path).expect("read obs-templates/scene-template.json");
+        let doc: Value = serde_json::from_str(&raw).expect("valid JSON");
+
+        assert_eq!(doc["name"], OBS_SCENE_COLLECTION_NAME);
+        assert_eq!(doc["current_transition"], "Cut");
+        let sources = doc["sources"].as_array().unwrap();
+
+        let gc = sources
+            .iter()
+            .find(|s| s["name"] == OBS_GAME_CAPTURE_NAME)
+            .expect("PUBG Game Capture source");
+        assert_eq!(gc["settings"]["window"], PUBG_OBS_WINDOW);
+        assert_eq!(gc["settings"]["capture_mode"], "window");
+
+        let dc = sources
+            .iter()
+            .find(|s| s["name"] == OBS_DISPLAY_CAPTURE_NAME)
+            .expect("PUBG Display Capture source");
+        assert_eq!(dc["id"], "monitor_capture");
+
+        let desktop = sources
+            .iter()
+            .find(|s| s["name"] == OBS_DESKTOP_AUDIO_NAME)
+            .expect("Desktop Audio source");
+        assert_eq!(desktop["mixers"], 3);
+
+        let mic = sources
+            .iter()
+            .find(|s| s["name"] == OBS_MIC_INPUT_NAME)
+            .expect("Mic/Aux source");
+        assert_eq!(mic["mixers"], 5);
+
+        let scene = sources
+            .iter()
+            .find(|s| s["name"] == OBS_SCENE_NAME)
+            .expect("PUBGAutoRec scene");
+        let items = scene["settings"]["items"].as_array().unwrap();
+        let gc_item = items
+            .iter()
+            .find(|i| i["name"] == OBS_GAME_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(gc_item["visible"], true);
+        assert_eq!(gc_item["align"], 5);
+        assert_eq!(gc_item["bounds_type"], 2);
+        assert_eq!(gc_item["bounds"]["x"], 1920.0);
+        assert_eq!(gc_item["bounds"]["y"], 1080.0);
+
+        let dc_item = items
+            .iter()
+            .find(|i| i["name"] == OBS_DISPLAY_CAPTURE_NAME)
+            .unwrap();
+        assert_eq!(dc_item["visible"], false);
+        assert_eq!(dc_item["align"], 5);
+        assert_eq!(dc_item["bounds_type"], 2);
+        assert_eq!(dc_item["bounds"]["x"], 1920.0);
+        assert_eq!(dc_item["bounds"]["y"], 1080.0);
+    }
+
+    #[tokio::test]
+    async fn obs_ws_client_queries_scene_collection_audio_devices_and_applies_hot_settings() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let recorded_requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let recorded_for_server = Arc::clone(&recorded_requests);
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            ws.send(Message::Text(
+                json!({ "op": 0, "d": { "obsWebSocketVersion": "5.5.2", "rpcVersion": 1 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "op": 2, "d": { "negotiatedRpcVersion": 1 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let req_type = req["d"]["requestType"].as_str().unwrap().to_string();
+                let req_id = req["d"]["requestId"].as_str().unwrap().to_string();
+                let req_data = req["d"]["requestData"].clone();
+                recorded_for_server
+                    .lock()
+                    .unwrap()
+                    .push((req_type.clone(), req_data.clone()));
+
+                let response_data = match req_type.as_str() {
+                    "GetSceneCollectionList" => json!({
+                        "currentSceneCollectionName": OBS_SCENE_COLLECTION_NAME,
+                        "sceneCollections": [OBS_SCENE_COLLECTION_NAME, "ExternalStream"]
+                    }),
+                    "GetInputPropertiesListPropertyItems" => {
+                        assert_eq!(req_data["propertyName"], "device_id");
+                        match req_data["inputName"].as_str().unwrap() {
+                            OBS_DESKTOP_AUDIO_NAME => json!({
+                                "propertyItems": [
+                                    { "itemName": "Default", "itemValue": "default", "itemEnabled": true },
+                                    { "itemName": "Voicemeeter Input", "itemValue": "{desktop-vm}", "itemEnabled": true }
+                                ]
+                            }),
+                            OBS_MIC_INPUT_NAME => json!({
+                                "propertyItems": [
+                                    { "itemName": "Default", "itemValue": "default", "itemEnabled": true },
+                                    { "itemName": "USB Condenser Mic", "itemValue": "{mic-usb}", "itemEnabled": true }
+                                ]
+                            }),
+                            other => panic!("unexpected inputName: {other}"),
+                        }
+                    }
+                    "SetInputSettings" => {
+                        assert_eq!(req_data["overlay"], true);
+                        Value::Null
+                    }
+                    "GetSceneItemId" => {
+                        assert_eq!(req_data["sceneName"], OBS_SCENE_NAME);
+                        match req_data["sourceName"].as_str().unwrap() {
+                            OBS_GAME_CAPTURE_NAME => json!({ "sceneItemId": 11 }),
+                            OBS_DISPLAY_CAPTURE_NAME => json!({ "sceneItemId": 22 }),
+                            other => panic!("unexpected sourceName: {other}"),
+                        }
+                    }
+                    "SetSceneItemEnabled" => {
+                        assert_eq!(req_data["sceneName"], OBS_SCENE_NAME);
+                        Value::Null
+                    }
+                    other => panic!("unexpected requestType: {other}"),
+                };
+
+                let mut d = serde_json::Map::new();
+                d.insert("requestType".into(), json!(req_type));
+                d.insert("requestId".into(), json!(req_id));
+                d.insert(
+                    "requestStatus".into(),
+                    json!({ "result": true, "code": 100 }),
+                );
+                if !response_data.is_null() {
+                    d.insert("responseData".into(), response_data);
+                }
+                let resp = json!({ "op": 7, "d": Value::Object(d) });
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = ObsWsClient::connect(port, "").await.unwrap();
+
+        assert_eq!(
+            client.current_scene_collection().await.unwrap(),
+            OBS_SCENE_COLLECTION_NAME
+        );
+
+        let devices = client.list_audio_devices().await.unwrap();
+        assert_eq!(
+            devices.desktop,
+            vec![
+                ObsAudioDevice {
+                    id: "default".into(),
+                    name: "Default".into(),
+                },
+                ObsAudioDevice {
+                    id: "{desktop-vm}".into(),
+                    name: "Voicemeeter Input".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            devices.mic,
+            vec![
+                ObsAudioDevice {
+                    id: "default".into(),
+                    name: "Default".into(),
+                },
+                ObsAudioDevice {
+                    id: "{mic-usb}".into(),
+                    name: "USB Condenser Mic".into(),
+                },
+            ]
+        );
+
+        client
+            .set_audio_device(OBS_DESKTOP_AUDIO_NAME, "{desktop-vm}")
+            .await
+            .unwrap();
+        client
+            .set_audio_device(OBS_MIC_INPUT_NAME, "")
+            .await
+            .unwrap();
+
+        client.apply_capture_mode(CaptureMode::Game).await.unwrap();
+        client
+            .apply_capture_mode(CaptureMode::GameFullscreen)
+            .await
+            .unwrap();
+        client
+            .apply_capture_mode(CaptureMode::Display)
+            .await
+            .unwrap();
+
+        drop(client);
+        server_task.await.unwrap();
+
+        let log = recorded_requests.lock().unwrap();
+        // Verify set_audio_device payloads
+        assert!(log.iter().any(|(t, d)| {
+            t == "SetInputSettings"
+                && d["inputName"] == OBS_DESKTOP_AUDIO_NAME
+                && d["inputSettings"]["device_id"] == "{desktop-vm}"
+                && d["overlay"] == true
+        }));
+        assert!(log.iter().any(|(t, d)| {
+            t == "SetInputSettings"
+                && d["inputName"] == OBS_MIC_INPUT_NAME
+                && d["inputSettings"]["device_id"] == "default"
+                && d["overlay"] == true
+        }));
+        // Verify Game & GameFullscreen update PUBG Game Capture with PUBG_OBS_WINDOW
+        assert!(log.iter().any(|(t, d)| {
+            t == "SetInputSettings"
+                && d["inputName"] == OBS_GAME_CAPTURE_NAME
+                && d["inputSettings"]["capture_mode"] == "window"
+                && d["inputSettings"]["window"] == PUBG_OBS_WINDOW
+        }));
+        assert!(log.iter().any(|(t, d)| {
+            t == "SetInputSettings"
+                && d["inputName"] == OBS_GAME_CAPTURE_NAME
+                && d["inputSettings"]["capture_mode"] == "any_fullscreen"
+                && d["inputSettings"]["window"] == PUBG_OBS_WINDOW
+        }));
+        // Verify Display toggled game off (id 11 -> false) and display on (id 22 -> true)
+        let tail_enabled: Vec<(i64, bool)> = log
+            .iter()
+            .filter(|(t, _)| t == "SetSceneItemEnabled")
+            .map(|(_, d)| {
+                (
+                    d["sceneItemId"].as_i64().unwrap(),
+                    d["sceneItemEnabled"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            tail_enabled,
+            vec![
+                (11, true),
+                (22, false), // Game
+                (11, true),
+                (22, false), // GameFullscreen
+                (11, false),
+                (22, true), // Display
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn obs_ws_client_list_audio_devices_tolerates_missing_input_on_external_obs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+
+            ws.send(Message::Text(
+                json!({ "op": 0, "d": { "obsWebSocketVersion": "5.5.2", "rpcVersion": 1 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+            ws.send(Message::Text(
+                json!({ "op": 2, "d": { "negotiatedRpcVersion": 1 } })
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let req_type = req["d"]["requestType"].as_str().unwrap();
+                let req_id = req["d"]["requestId"].as_str().unwrap();
+                let req_data = &req["d"]["requestData"];
+
+                let resp = match req_type {
+                    "GetSceneCollectionList" => json!({
+                        "op": 7,
+                        "d": {
+                            "requestType": req_type,
+                            "requestId": req_id,
+                            "requestStatus": { "result": true, "code": 100 },
+                            "responseData": { "currentSceneCollectionName": "UserPersonalStream" }
+                        }
+                    }),
+                    "GetInputPropertiesListPropertyItems" => {
+                        if req_data["inputName"] == OBS_DESKTOP_AUDIO_NAME {
+                            json!({
+                                "op": 7,
+                                "d": {
+                                    "requestType": req_type,
+                                    "requestId": req_id,
+                                    "requestStatus": { "result": true, "code": 100 },
+                                    "responseData": {
+                                        "propertyItems": [
+                                            { "itemName": "Default", "itemValue": "default" }
+                                        ]
+                                    }
+                                }
+                            })
+                        } else {
+                            // External OBS deleted Mic/Aux
+                            json!({
+                                "op": 7,
+                                "d": {
+                                    "requestType": req_type,
+                                    "requestId": req_id,
+                                    "requestStatus": {
+                                        "result": false,
+                                        "code": 600,
+                                        "comment": "No source was found by the name of Mic/Aux"
+                                    }
+                                }
+                            })
+                        }
+                    }
+                    other => panic!("unexpected requestType: {other}"),
+                };
+                ws.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let client = ObsWsClient::connect(port, "").await.unwrap();
+        assert_eq!(
+            client.current_scene_collection().await.unwrap(),
+            "UserPersonalStream"
+        );
+        let devices = client.list_audio_devices().await.unwrap();
+        assert_eq!(devices.desktop.len(), 1);
+        assert!(devices.mic.is_empty());
+
+        drop(client);
+        server_task.await.unwrap();
     }
 }
