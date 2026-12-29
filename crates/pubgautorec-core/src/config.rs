@@ -120,6 +120,7 @@ pub enum CaptureMode {
     #[default]
     Game,
     GameFullscreen,
+    WindowWgc,
     Display,
 }
 
@@ -636,8 +637,8 @@ mod tests {
             loaded.config.record_resolution,
             RecordResolution::NativeCap1080p
         );
-        assert_eq!(APP_DISPLAY_VERSION, "alpha0.3");
-        assert_eq!(APP_SEMVER, "0.3.0-alpha.3");
+        assert_eq!(APP_DISPLAY_VERSION, "alpha0.4");
+        assert_eq!(APP_SEMVER, "0.4.0-alpha.4");
         assert!(tmp.path().join("config.json").exists());
         assert!(loaded.paths.cache_dir.ends_with("cache") && loaded.paths.cache_dir.is_dir());
         assert!(loaded.paths.clips_dir.ends_with("clips") && loaded.paths.clips_dir.is_dir());
@@ -831,8 +832,8 @@ mod tests {
 
     #[test]
     fn version_constants_match_alpha03_and_legacy_alpha02_config_deserializes() {
-        assert_eq!(APP_DISPLAY_VERSION, "alpha0.3");
-        assert_eq!(APP_SEMVER, "0.3.0-alpha.3");
+        assert_eq!(APP_DISPLAY_VERSION, "alpha0.4");
+        assert_eq!(APP_SEMVER, "0.4.0-alpha.4");
 
         let legacy_json = r#"{
             "schema_version": 1,
@@ -883,6 +884,31 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<MirrorPreset>("\"gh_fast\"").unwrap(),
             MirrorPreset::GhFast
+        );
+    }
+
+    #[test]
+    fn version_constants_match_alpha04_and_capture_mode_window_wgc_round_trips() {
+        assert_eq!(APP_DISPLAY_VERSION, "alpha0.4");
+        assert_eq!(APP_SEMVER, "0.4.0-alpha.4");
+
+        // Legacy alpha0.3 config JSON without any alpha0.4 fields deserializes cleanly
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "capture_mode": "game_fullscreen",
+            "obs_ws_port": 44551,
+            "record_mic": true,
+            "close_to_tray": true
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(cfg.capture_mode, CaptureMode::GameFullscreen);
+
+        // New 4th mode WindowWgc round-trips as "window_wgc"
+        let mode: CaptureMode = serde_json::from_str("\"window_wgc\"").unwrap();
+        assert_eq!(mode, CaptureMode::WindowWgc);
+        assert_eq!(
+            serde_json::to_string(&CaptureMode::WindowWgc).unwrap(),
+            "\"window_wgc\""
         );
     }
 }

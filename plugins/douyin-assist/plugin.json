@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "douyin-assist",
   "name": "抖音发布助手",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "category": "assistant",
   "description": "零风控半自动助手：一键复制标题与话题、打开抖音创作者上传页并高亮定位成片",
   "runtime": "native",

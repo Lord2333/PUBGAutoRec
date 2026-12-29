@@ -58,7 +58,7 @@ pub fn format_tray_menu_labels(
     }
 }
 
-/// Formats the dynamic system tray hover tooltip (`PUBGAutoRec alpha0.3 - <状态>`).
+/// Formats the dynamic system tray hover tooltip (`PUBGAutoRec alpha0.4 - <状态>`).
 pub fn format_tray_tooltip(obs_state: &ObsConnectionState) -> String {
     let suffix = match obs_state {
         ObsConnectionState::Recording { .. } => "录制中",

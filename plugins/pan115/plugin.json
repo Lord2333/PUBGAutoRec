@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "pan115",
   "name": "115 网盘",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "category": "cloud_drive",
   "description": "扫码直连 115 网盘，支持秒传与阿里云 OSS 分片直传",
   "runtime": "native",

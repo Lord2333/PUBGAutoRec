@@ -950,7 +950,7 @@ mod tests {
         assert_eq!(manifest["api_version"], 1);
         assert_eq!(manifest["id"], "douyin-assist");
         assert_eq!(manifest["name"], "抖音发布助手");
-        assert_eq!(manifest["version"], "0.3.0");
+        assert_eq!(manifest["version"], "0.4.0");
         assert_eq!(manifest["category"], "assistant");
         assert_eq!(manifest["runtime"], "native");
         assert_eq!(manifest["entry"]["windows"], "douyin-assist.exe");

@@ -1,5 +1,5 @@
-pub const APP_DISPLAY_VERSION: &str = "alpha0.3";
-pub const APP_SEMVER: &str = "0.3.0-alpha.3";
+pub const APP_DISPLAY_VERSION: &str = "alpha0.4";
+pub const APP_SEMVER: &str = "0.4.0-alpha.4";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AppError {
@@ -24,6 +24,8 @@ pub enum AppError {
 }
 
 pub mod config;
+pub mod diagnostics;
+pub mod gpu_probe;
 pub mod pubg_demo;
 pub mod pubg_settings;
 pub mod planner;
