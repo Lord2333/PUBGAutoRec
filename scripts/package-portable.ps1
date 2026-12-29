@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-    Assembles portable Windows x64 ZIP distributions and SHA256SUMS.txt for PUBGAutoRec.
+    Assembles portable Windows x64 ZIP distributions, standalone .exe, and SHA256SUMS.txt for PUBGAutoRec.
 
 .DESCRIPTION
-    Builds one or all of the following portable Windows x64 release archives:
+    Builds one or all of the following portable Windows x64 release artifacts:
     - full:    PUBGAutoRec-<Version>-win-x64-portable-full.zip
                (PUBGAutoRec.exe + bin/ffmpeg.exe + slimmed OBS 30.2.3 + empty cache/clips/exports/plugins)
     - lite:    PUBGAutoRec-<Version>-win-x64-portable-lite.zip
@@ -12,23 +12,25 @@
                (top-level obs-portable/ directory matching full layout when extracted alongside lite)
     - plugins: PUBGAutoRec-plugins-<Version>-win-x64.zip
                (top-level plugins/ directory containing official upload plugins: webdav, pan115, bilibili, douyin-assist)
-    - SHA256SUMS.txt (lowercase SHA-256 checksums, LF line endings, UTF-8 without BOM)
+    - exe:     PUBGAutoRec-<Version>-win-x64.exe
+               (standalone main executable emitted whenever 'all', 'full', or 'lite' is built, for in-app self-update)
+    - SHA256SUMS.txt (lowercase SHA-256 checksums for all emitted artifacts, LF line endings, UTF-8 without BOM)
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.2 -Variant all
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.3 -Variant all
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.2 -Variant lite -OutputDir .\release
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.3 -Variant lite -OutputDir .\release
 
 .EXAMPLE
     pwsh -File scripts/package-portable.ps1 -Variant obs
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.2 -Variant plugins
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.3 -Variant plugins
 #>
 
 param(
-    [string]$Version = "alpha0.2",
+    [string]$Version = "alpha0.3",
     [ValidateSet("all", "full", "lite", "obs", "plugins")]
     [string]$Variant = "all",
     [string]$OutputDir = "",
@@ -50,13 +52,15 @@ $MaxFullZipSizeMB = 180
 $MaxLiteZipSizeMB = 95
 $MaxObsZipSizeMB = 130
 $MaxPluginsZipSizeMB = 25
+$MinStandaloneExeSizeMB = 2
+$MaxStandaloneExeSizeMB = 30
 
 $BuildFull = ($Variant -eq "all" -or $Variant -eq "full")
 $BuildLite = ($Variant -eq "all" -or $Variant -eq "lite")
 $BuildObs = ($Variant -eq "all" -or $Variant -eq "obs")
 $BuildPlugins = ($Variant -eq "all" -or $Variant -eq "plugins")
 
-$NeedApp = ($BuildFull -or $BuildLite)
+$NeedExe = ($BuildFull -or $BuildLite)
 $NeedFfmpeg = ($BuildFull -or $BuildLite)
 $NeedObs = ($BuildFull -or $BuildObs)
 $NeedVersion = ($BuildFull -or $BuildLite -or $BuildPlugins)
@@ -514,14 +518,15 @@ function New-PortableZip {
 
 function Write-Sha256Sums {
     param(
-        [Parameter(Mandatory = $true)][string[]]$ZipPaths,
+        [Alias("ZipPaths")]
+        [Parameter(Mandatory = $true)][string[]]$ArtifactPaths,
         [Parameter(Mandatory = $true)][string]$ChecksumPath
     )
 
     $checksumLines = [System.Collections.Generic.List[string]]::new()
-    foreach ($zipPath in $ZipPaths) {
-        $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $fileName = [System.IO.Path]::GetFileName($zipPath)
+    foreach ($artifactPath in $ArtifactPaths) {
+        $hash = (Get-FileHash -LiteralPath $artifactPath -Algorithm SHA256).Hash.ToLowerInvariant()
+        $fileName = [System.IO.Path]::GetFileName($artifactPath)
         $checksumLines.Add("$hash  $fileName")
     }
 
@@ -598,16 +603,18 @@ $PluginsZipPath = if ($BuildPlugins -and -not [string]::IsNullOrWhiteSpace($Reso
     Join-Path $OutputDir "PUBGAutoRec-plugins-$Version-win-x64.zip"
 }
 
-# 2. Locate compiled PUBGAutoRec release executable (only when building full/lite)
+$StandaloneExePath = Join-Path $OutputDir "PUBGAutoRec-$Version-win-x64.exe"
+
+# 2. Locate compiled PUBGAutoRec release executable (only when building all/full/lite)
 $ResolvedExePath = ""
-if ($NeedApp) {
+if ($NeedExe) {
     $ResolvedExePath = Find-ReleaseExecutable -RequestedPath $ExePath -RepoRootPath $RepoRoot -BaseDir $CurrentDir
 }
 
 Write-Host "[packager] Variant:    $Variant"
 Write-Host "[packager] Version:    $Version"
 Write-Host "[packager] Output Dir: $OutputDir"
-if ($NeedApp) {
+if ($NeedExe) {
     Write-Host "[packager] Executable: $ResolvedExePath"
 }
 if ($BuildPlugins) {
@@ -708,7 +715,7 @@ $pluginsRequiredEntries = @(
     "plugins/douyin-assist/douyin-assist.exe"
 )
 
-$producedZips = [System.Collections.Generic.List[string]]::new()
+$producedArtifacts = [System.Collections.Generic.List[string]]::new()
 
 if ($BuildFull) {
     New-PortableZip `
@@ -719,7 +726,7 @@ if ($BuildFull) {
         -Label "full" `
         -RequiredEntries $fullRequiredEntries `
         -EmptyDirectories @("plugins/")
-    $producedZips.Add($FullZipPath)
+    $producedArtifacts.Add($FullZipPath)
 }
 
 if ($BuildLite) {
@@ -732,7 +739,7 @@ if ($BuildLite) {
         -RequiredEntries $liteRequiredEntries `
         -ForbiddenPrefixes @("obs-portable/") `
         -EmptyDirectories @("plugins/")
-    $producedZips.Add($LiteZipPath)
+    $producedArtifacts.Add($LiteZipPath)
 }
 
 if ($BuildObs) {
@@ -744,7 +751,7 @@ if ($BuildObs) {
         -Label "obs" `
         -RequiredEntries $obsRequiredEntries `
         -RequiredPrefix "obs-portable/"
-    $producedZips.Add($ObsZipPath)
+    $producedArtifacts.Add($ObsZipPath)
 }
 
 if ($BuildPlugins) {
@@ -756,9 +763,30 @@ if ($BuildPlugins) {
         -Label "plugins" `
         -RequiredEntries $pluginsRequiredEntries `
         -RequiredPrefix "plugins/"
-    $producedZips.Add($PluginsZipPath)
+    $producedArtifacts.Add($PluginsZipPath)
+}
+
+# 6b. Emit standalone .exe for Approach A in-app self-updater (whenever building all/full/lite)
+if ($NeedExe) {
+    $resolvedSrcExe = [System.IO.Path]::GetFullPath($ResolvedExePath)
+    $resolvedDstExe = [System.IO.Path]::GetFullPath($StandaloneExePath)
+    if (-not [string]::Equals($resolvedSrcExe, $resolvedDstExe, [System.StringComparison]::OrdinalIgnoreCase)) {
+        Copy-Item -LiteralPath $ResolvedExePath -Destination $StandaloneExePath -Force
+    }
+    if (-not (Test-Path -LiteralPath $StandaloneExePath)) {
+        throw "[exe] Standalone executable missing after copy: $StandaloneExePath"
+    }
+    $exeSizeBytes = (Get-Item -LiteralPath $StandaloneExePath).Length
+    $exeSizeMB = [math]::Round($exeSizeBytes / 1MB, 2)
+    $minExeBytes = [long]$MinStandaloneExeSizeMB * 1MB
+    $maxExeBytes = [long]$MaxStandaloneExeSizeMB * 1MB
+    Write-Host "[done] [exe] Standalone executable created: $StandaloneExePath ($exeSizeMB MB)"
+    if ($exeSizeBytes -lt $minExeBytes -or $exeSizeBytes -gt $maxExeBytes) {
+        throw "[exe] Standalone executable size sanity check failed: $exeSizeMB MB ($exeSizeBytes bytes) outside allowed [$MinStandaloneExeSizeMB MB, $MaxStandaloneExeSizeMB MB] range."
+    }
+    $producedArtifacts.Add($StandaloneExePath)
 }
 
 # 7. Write SHA256SUMS.txt (lowercase sha256, two spaces, filename, LF, UTF-8 no BOM)
 $ChecksumPath = Join-Path $OutputDir "SHA256SUMS.txt"
-Write-Sha256Sums -ZipPaths $producedZips.ToArray() -ChecksumPath $ChecksumPath
+Write-Sha256Sums -ArtifactPaths $producedArtifacts.ToArray() -ChecksumPath $ChecksumPath

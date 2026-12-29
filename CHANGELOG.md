@@ -2,7 +2,41 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范记录重要变更。
 
-> **版本号映射规范**：对外展示的里程碑版本号与软件内部 SemVer 一一对应，例如 `alpha0.2` = `0.2.0-alpha.2`、`alpha0.1` = `0.1.0-alpha.1`（统一同步于 Rust `Cargo.toml`、`package.json`、`tauri.conf.json` 与发布产物）。
+> **版本号映射规范**：对外展示的里程碑版本号与软件内部 SemVer 一一对应，例如 `alpha0.3` = `0.3.0-alpha.3`、`alpha0.2` = `0.2.0-alpha.2`、`alpha0.1` = `0.1.0-alpha.1`（统一同步于 Rust `Cargo.toml`、`package.json`、`tauri.conf.json` 与发布产物）。
+
+---
+
+## [alpha0.3] (0.3.0-alpha.3) - 2026-12-28
+
+针对 `alpha0.2` 实机实战测试暴露的黑屏与粗剪竞态问题完成根因修复，并新增 PUBG 回放（Demo）启动自检与无损自动开启、独立电脑/麦克风设备选择与多音轨录制/导出剔除、磁盘持久化粗剪队列面板、Windows 系统托盘后台驻留与全任务退出保护、顶栏/左栏精简重构以及支持国内加速镜像的方案 A 安全自更新闭环。
+
+### 缺陷修复 (Fixed)
+
+- **OBS 录屏有声音无画面（纯黑屏）根因修复**：遵循 OBS `encode_dstr` 规范将 `game_capture`（及进程音频捕获）的窗口串转义为 `PUBG#3A BATTLEGROUNDS:UnrealWindow:TslGame.exe`（同步修复 `obs_controller.rs` 与 `obs-templates/scene-template.json`），并为视频源恢复画布内缩放边界（`bounds_type: 2` / `OBS_BOUNDS_SCALE_INNER`、`bounds_align: 0`、`align: 5`）；新增「游戏窗口 / 全屏游戏 / 显示器捕获」三种模式并在同一场景内经 `obs-websocket` v5 即时热切换，无需重启 OBS。
+- **粗剪竞态彻底修复（MP4 `moov` 落盘等待 + 退游 15 秒尾部宽限期）**：
+  - 停录收到 `cache_path` 后执行 `wait_for_media_ready`（最长 10 秒轮询文件可读、连续两次体积稳定且 `probe_media_streams` 返回有效时长），杜绝 OBS 仍在回写 MP4 `moov` 时立即探测导致粗剪失败；
+  - `TslGame.exe` 退出时若 `Demos` 尚未刷盘完毕，将尾部录屏存入 `pending_tail_recording` 保留 **15 秒**宽限期继续匹配晚到回放，不再提前丢失粗剪；超时无新回放且确认 PUBG 回放关闭时在粗剪队列明确记录原因并保留原片。
+- **托管便携 OBS 与外置 OBS 生命周期边界防护**：禁止在托管便携 OBS 运行期间直接覆写 `basic.ini` / `PUBGAutoRec.json`；热参数走 `obs-websocket` 实时生效，结构性参数（分辨率、FPS、Track 4 开关、端口）仅对本程序托管启动的便携 `obs64.exe` 在空闲时优雅重启生效（录屏中推迟至本局结束后）；连接 `lite` 用户自备外置 OBS（活动场景集合非 `PUBGAutoRec`）时绝不修改其场景或终止其进程。
+
+### 新增功能 (Added)
+
+- **PUBG 回放（Demo）录制启动自检与无损外科手术式开启（`pubg_settings.rs`）**：启动自动定位并解析 `GameUserSettings.ini` 中的 `bUseClientReplay`；当处于关闭且游戏未运行时单行无损改写为 `bUseClientReplay=True`（原样保留 UTF-16LE/UTF-8 BOM、CRLF/LF、重复键 `PreloadingMaps` 与超长键位串 `CustomInputSettins`，首次备份 `.pubgautorec.bak` 并自动临时解除/恢复只读属性）并弹窗告知；若游戏已在运行则绝不写盘，改为弹窗 + 常驻警示条提醒在游戏内「设置 → 游戏玩法 → 功能 → 回放」开启，并在退游后自动复检修正（兜底网吧同步云端设置把回放关掉的场景）。
+- **独立电脑音频 & 麦克风设备选择 + 多音轨录制与导出音轨剔除**：
+  - 通过 `obs-websocket` v5 枚举 OBS 识别的全部物理与虚拟声卡设备，在「设置 → 录制与热键」独立选择「电脑音频设备」与「麦克风设备」并即时热生效（换网吧设备失效时自动回退 `default` 并温和提示）；
+  - OBS 升级为多音轨 MP4 录制（`RecTracks=7`：Track 1 全混音预览、Track 2 纯电脑音频不含麦、Track 3 纯麦克风；可选启用 Track 4 `RecTracks=15` `wasapi_process_output_capture` 纯 PUBG 游戏原声且不混入 Track 1 防回声），FFmpeg 无损粗剪通过 `-map 0:v:0 -map 0:a? -c copy` 完整保留全音轨；
+  - 单局与合集导出统一新增音轨选择器：**保留全部声音（`all`）** / **剔除麦克风（`exclude_mic`）** / **纯游戏原声（`game_only`）** / **静音（`mute`）**；老版本单音轨素材缺失目标音轨时自动回退 `0:a:0` 并推送温和提示，绝不崩溃。
+- **磁盘持久化粗剪队列与素材库进度面板（`<cache_dir>/_rough_cut_queue.json`）**：原子持久化最近 20 条粗剪任务记录与重试上下文，启动自动将异常中断任务恢复为可重试失败项；素材库顶部新增 `RoughCutQueuePanel`，实时展示排队中、等待原片落盘、解析回放、逐段粗剪进度（`第 k/n 段`）与失败原因，提供「重试粗剪」「打开缓存目录」「清除」操作，严格守住“粗剪未全部校验通过绝不删原片”铁律。
+- **Windows 系统托盘后台驻留与全任务退出保护**：启用 Tauri `tray-icon`，点击窗口 `×` 默认最小化至托盘继续录屏、粗剪与上传（可在设置切换）；双击托盘唤出主窗口，右键菜单严格包含 6 项（`打开主页面`、`PUBG 进程状态`、`录制状态`、`开始/停止录制`、`打开素材文件夹`、`退出`）；真正退出或更新重启前统一检查 **4 类活跃任务**（后台上传、正在录屏、正在粗剪、正在导出）并弹窗确认，确认后按序停录保 `moov`、取消上传导出并清理「下机即焚」临时凭证、向托管便携 `obs64.exe` 发送 `WM_CLOSE` 释放 U 盘文件占用锁。
+- **顶栏与左栏精简重构**：删除左侧边栏底部重复的 OBS 按钮（保留顶栏右侧 OBS 状态按钮）；将顶栏左侧原 `F8 手动标记` 按钮替换为实时可点击的 **PUBG 进程状态胶囊**（`PUBG 运行中` / `PUBG 未运行`，`F8` 全局热键继续后台生效）。
+- **「关于」设置页、红点更新提醒与方案 A 国内镜像安全自更新（`updater.rs`）**：
+  - 设置页新增第 6 标签页「关于」，集中展示版本信息、更新源切换（GitHub 官方 / 国内加速镜像 `gh-proxy.com`、`ghfast.top` 与自定义 `https://` 前缀）、启动静默检查与预发布通道开关；检测到新版本时左栏「设置」按钮与设置页「关于」标签同步亮起红点；
+  - 采用**方案 A**：拉取固定浮动标签 `latest-manifest` 下的 `latest.json`（免 `api.github.com` 限流且兼容预发布通道，404 时降级直连 GitHub API + `SHA256SUMS.txt`），流式下载独立 `.exe`（~6–8 MB）并强制 SHA-256 逐字节校验，经 `apply_update.cmd` 启动 `PUBGAutoRec_<ver>.exe --cleanup-old <old_exe>`，**新版成功初始化后**再严格限定在程序根目录内安全删除旧 `.exe`（零变砖、不覆盖配置与素材）；无网/离线网吧静默跳过不卡顿。
+
+### 打包与发布 (Packaging & CI)
+
+- **独立 `.exe` 产物与 5 项校验和**：`scripts/package-portable.ps1` 默认版本升级至 `alpha0.3`，在构建 `all` / `full` / `lite` 时同步输出独立主程序 `PUBGAutoRec-alpha0.3-win-x64.exe`（强制 `2 MB – 30 MB` 体积门禁）并纳入 `SHA256SUMS.txt`（`-Variant all` 生成 5 条校验记录）。
+- **浮动 `latest-manifest` 自动发布流水线与模板校验**：`.github/workflows/build-windows.yml` 在 Ubuntu `test` 任务新增 `obs-templates/scene-template.json` 的 `jq` 校验；Windows 发布流程同步上传全部 6 个文件（4 个便携 ZIP + 独立 `.exe` + `SHA256SUMS.txt`），推送版本标签后自动生成并校验 `latest.json`（发布 `alpha`/`beta`/`rc` 时保留既有 `stable` 记录）覆写上传至非预发布浮动 Release 标签 `latest-manifest`（`--latest=false`，不抢占仓库 Latest 徽章）。
+- **向后兼容 `alpha0.1` / `alpha0.2`**：`config.json` 与 `events.json` 所有新增字段均启用 `#[serde(default)]`，老版本便携配置与单音轨素材直接兼容。
 
 ---
 

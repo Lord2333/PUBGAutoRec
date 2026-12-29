@@ -7,6 +7,8 @@ on:
     tags:
       - "v*"
       - "alpha*"
+      - "beta*"
+      - "rc*"
   pull_request:
   workflow_dispatch:
 
@@ -39,17 +41,22 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Validate official plugin manifests
+      - name: Validate official plugin manifests and OBS scene template
         run: |
-          jq . plugins/webdav/plugin.json plugins/pan115/plugin.json plugins/bilibili/plugin.json plugins/douyin-assist/plugin.json > /dev/null
-          jq . plugins/*/plugin.json > /dev/null
+          jq . plugins/webdav/plugin.json plugins/pan115/plugin.json plugins/bilibili/plugin.json plugins/douyin-assist/plugin.json obs-templates/scene-template.json > /dev/null
+          jq . plugins/*/plugin.json obs-templates/scene-template.json > /dev/null
 
       - name: Run Rust workspace tests (core, plugin SDK, and plugins)
         run: cargo test --workspace --exclude pubgautorec
+
+      - name: Run Rust clippy (core, plugin SDK, and plugins)
+        run: cargo clippy --workspace --exclude pubgautorec --all-targets -- -D warnings
 
       - name: Install frontend dependencies, test, typecheck, and build
         run: |
@@ -65,7 +72,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.2' }}
+      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.3' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -83,6 +90,8 @@ jobs:
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -95,13 +104,16 @@ jobs:
       - name: Run full Rust workspace tests
         run: cargo test --workspace
 
+      - name: Run full Rust workspace clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
       - name: Build Tauri v2 Windows release binary (no installer)
         run: pnpm exec tauri build --no-bundle
 
       - name: Build official upload plugin release binaries
         run: cargo build --release -p webdav-uploader -p pan115-uploader -p bilibili-uploader -p douyin-assist
 
-      - name: Assemble Windows portable packages (full, lite, obs, plugins + SHA256SUMS)
+      - name: Assemble Windows portable packages (full, lite, obs, plugins, standalone exe + SHA256SUMS)
         shell: pwsh
         run: pwsh -File scripts/package-portable.ps1 -Version "$env:RELEASE_VERSION" -Variant all
 
@@ -114,11 +126,12 @@ jobs:
             PUBGAutoRec-*-win-x64-portable-lite.zip
             PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
             PUBGAutoRec-plugins-*-win-x64.zip
+            PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64.exe
             SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/') && github.ref_name != 'latest-manifest'
         uses: softprops/action-gh-release@v2
         with:
           name: "PUBGAutoRec ${{ github.ref_name }}"
@@ -127,6 +140,7 @@ jobs:
             PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64-portable-lite.zip
             PUBGAutoRec-obs-30.2.3-slim-win-x64.zip
             PUBGAutoRec-plugins-${{ env.RELEASE_VERSION }}-win-x64.zip
+            PUBGAutoRec-${{ env.RELEASE_VERSION }}-win-x64.exe
             SHA256SUMS.txt
           fail_on_unmatched_files: true
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
@@ -140,12 +154,219 @@ jobs:
             | `PUBGAutoRec-${{ github.ref_name }}-win-x64-portable-lite.zip` | 主程序 + FFmpeg + 空 `plugins/` 目录（不含 OBS） | 已有精简 OBS / 后续版本轻量覆盖升级 / 或自带 OBS 连接 `127.0.0.1:44551` |
             | `PUBGAutoRec-obs-30.2.3-slim-win-x64.zip` | 本项目精简预配置版 OBS `30.2.3`（顶层 `obs-portable/`） | 与轻量包解压至同一目录即可合并为完整便携环境，无需重复下载 |
             | `PUBGAutoRec-plugins-${{ github.ref_name }}-win-x64.zip` | 4 个官方上传插件（顶层 `plugins/`：`webdav`、`pan115`、`bilibili`、`douyin-assist`） | 可选外置上传插件包（≤ 25 MB）；解压到 `full` 或 `lite` 同目录即可合并使用，不装则主程序零膨胀 |
-            | `SHA256SUMS.txt` | 以上 4 个 ZIP 发布包的 SHA-256 校验和 | 验证压缩包完整性与防篡改 |
+            | `PUBGAutoRec-${{ github.ref_name }}-win-x64.exe` | 独立单文件主程序（~6–8 MB） | 供应用内「关于 → 一键更新」下载与 SHA-256 校验，也可直接覆盖旧版 `PUBGAutoRec.exe` |
+            | `SHA256SUMS.txt` | 以上 4 个便携 ZIP 与独立 `.exe` 的 SHA-256 校验和（共 5 项） | 验证压缩包与单文件主程序完整性、防篡改 |
 
-            > **合并使用说明**：
+            > **合并使用与在线更新说明**：
             > - 将 `portable-lite` 与 `obs-30.2.3-slim` 解压到**同一个文件夹**，合并后的目录结构与 `portable-full` 完全一致（包含 `PUBGAutoRec.exe`、`bin/ffmpeg.exe`、`obs-portable/` 与 `plugins/`）。
             > - 需要一键上传成片到网盘或视频平台时，将 `PUBGAutoRec-plugins-${{ github.ref_name }}-win-x64.zip` 解压到 **`full` 或 `lite` 的同一个目录**（与 `PUBGAutoRec.exe` 同级），顶层 `plugins/` 会自动合并至 `./plugins/<插件名>/`，在「设置 → 上传插件」中点击刷新或重启软件即可启用。
+            > - 自 `alpha0.3` 起，后续升级可直接在应用内 **「设置 → 关于 → 一键更新并重启」** 完成（支持 GitHub 官方与国内加速镜像，仅下载 ~6–8 MB 独立 `.exe` 并校验 SHA-256，新版启动成功后再自动清理旧 `.exe`，不覆盖配置与素材）。
             >
             > **网吧「下机即焚」安全模式**：在「设置 → 上传插件」中开启**退出软件时自动清空所有插件登录凭证（下机即焚）**后，插件的敏感登录态/密码/Cookie/Token 仅存于系统临时会话目录（`%TEMP%`），**永不写入用户 U 盘或注册表**；退出软件时自动清空，且下次启动会自动清扫异常崩溃残留。
             >
-            > **校验说明**：可通过 `SHA256SUMS.txt` 校验压缩包完整性（PowerShell：`Get-FileHash <zip文件名> -Algorithm SHA256`）。
+            > **校验说明**：可通过 `SHA256SUMS.txt` 校验发布文件完整性（PowerShell：`Get-FileHash <文件名> -Algorithm SHA256`）。
+
+      - name: Generate latest.json and publish floating latest-manifest release
+        if: startsWith(github.ref, 'refs/tags/') && github.ref_name != 'latest-manifest'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+
+          $tag = $env:RELEASE_TAG
+          $repo = $env:GITHUB_REPOSITORY
+
+          $pkg = Get-Content -LiteralPath "package.json" -Raw -Encoding utf8 | ConvertFrom-Json
+          $semver = [string]$pkg.version
+          if ([string]::IsNullOrWhiteSpace($semver)) {
+              throw "Failed to read version from package.json"
+          }
+
+          $exeName = "PUBGAutoRec-$tag-win-x64.exe"
+          if (-not (Test-Path -LiteralPath $exeName)) {
+              throw "Standalone executable not found for manifest generation: $exeName"
+          }
+
+          $exeItem = Get-Item -LiteralPath $exeName
+          $exeSize = [int64]$exeItem.Length
+          $exeSha256 = (Get-FileHash -LiteralPath $exeName -Algorithm SHA256).Hash.ToLowerInvariant()
+
+          $isPrerelease = [regex]::IsMatch($tag, '(?i)(alpha|beta|rc)') -or $semver.Contains('-')
+
+          $notes = "PUBGAutoRec $tag ($semver)"
+          if (Test-Path -LiteralPath "CHANGELOG.md") {
+              $changelogLines = Get-Content -LiteralPath "CHANGELOG.md" -Encoding utf8
+              $inSection = $false
+              $sectionLines = [System.Collections.Generic.List[string]]::new()
+              $headerPrefix = "## [$tag]"
+              foreach ($line in $changelogLines) {
+                  if (-not $inSection) {
+                      if ($line.StartsWith($headerPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                          $inSection = $true
+                      }
+                  } else {
+                      if ($line.StartsWith("## [", [System.StringComparison]::OrdinalIgnoreCase) -or $line.Trim() -eq "---") {
+                          break
+                      }
+                      $sectionLines.Add($line)
+                  }
+              }
+              $extractedNotes = ($sectionLines.ToArray() -join "`n").Trim()
+              if (-not [string]::IsNullOrWhiteSpace($extractedNotes)) {
+                  $notes = $extractedNotes
+              }
+          }
+
+          $previousStable = $null
+          if ($isPrerelease) {
+              $existingManifestUrl = "https://github.com/$repo/releases/download/latest-manifest/latest.json"
+              $prevManifestPath = Join-Path ([System.IO.Path]::GetTempPath()) "prev-latest-manifest.json"
+              try {
+                  if (Test-Path -LiteralPath $prevManifestPath) {
+                      Remove-Item -LiteralPath $prevManifestPath -Force
+                  }
+                  Write-Host "[manifest] Fetching previous latest.json to preserve stable channel: $existingManifestUrl"
+                  Invoke-WebRequest -Uri $existingManifestUrl -OutFile $prevManifestPath -UseBasicParsing -TimeoutSec 15
+                  $rawPrev = Get-Content -LiteralPath $prevManifestPath -Raw -Encoding utf8
+                  if (-not [string]::IsNullOrWhiteSpace($rawPrev)) {
+                      $existingObj = $rawPrev | ConvertFrom-Json
+                      if ($null -ne $existingObj -and $null -ne $existingObj.PSObject.Properties["stable"] -and $null -ne $existingObj.stable) {
+                          $prev = $existingObj.stable
+                          $prevExe = if ($null -ne $prev.PSObject.Properties["exe"]) { $prev.exe } else { $null }
+                          $prevTag = if ($null -ne $prev.PSObject.Properties["tag"]) { [string]$prev.tag } else { "" }
+                          $prevVer = if ($null -ne $prev.PSObject.Properties["version"]) { [string]$prev.version } else { "" }
+                          $prevExeName = if ($null -ne $prevExe -and $null -ne $prevExe.PSObject.Properties["name"]) { [string]$prevExe.name } else { "" }
+                          $prevExeUrl = if ($null -ne $prevExe -and $null -ne $prevExe.PSObject.Properties["url"]) { [string]$prevExe.url } else { "" }
+                          $prevExeSha = if ($null -ne $prevExe -and $null -ne $prevExe.PSObject.Properties["sha256"]) { [string]$prevExe.sha256 } else { "" }
+                          $prevExeSize = if ($null -ne $prevExe -and $null -ne $prevExe.PSObject.Properties["size_bytes"] -and $null -ne $prevExe.size_bytes) { [int64]$prevExe.size_bytes } else { [int64]0 }
+
+                          if (-not [string]::IsNullOrWhiteSpace($prevTag) -and
+                              -not [string]::IsNullOrWhiteSpace($prevVer) -and
+                              -not [string]::IsNullOrWhiteSpace($prevExeName) -and
+                              -not [string]::IsNullOrWhiteSpace($prevExeUrl) -and
+                              -not [string]::IsNullOrWhiteSpace($prevExeSha) -and
+                              $prevExeSize -gt 0) {
+                              $rawPub = if ($null -ne $prev.PSObject.Properties["published_at"]) { $prev.published_at } else { "" }
+                              $prevPub = if ($rawPub -is [datetime]) {
+                                  $rawPub.ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+                              } elseif ($null -ne $rawPub) {
+                                  [string]$rawPub
+                              } else {
+                                  ""
+                              }
+                              $prevNotes = if ($null -ne $prev.PSObject.Properties["notes"] -and $null -ne $prev.notes) { [string]$prev.notes } else { "" }
+                              $prevReleaseUrl = if ($null -ne $prev.PSObject.Properties["release_url"] -and $null -ne $prev.release_url) { [string]$prev.release_url } else { "https://github.com/$repo/releases/tag/$prevTag" }
+                              $prevPrerelease = if ($null -ne $prev.PSObject.Properties["prerelease"] -and $null -ne $prev.prerelease) { [bool]$prev.prerelease } else { $false }
+
+                              $previousStable = [ordered]@{
+                                  tag          = $prevTag
+                                  version      = $prevVer
+                                  prerelease   = $prevPrerelease
+                                  published_at = $prevPub
+                                  notes        = $prevNotes
+                                  release_url  = $prevReleaseUrl
+                                  exe          = [ordered]@{
+                                      name       = $prevExeName
+                                      url        = $prevExeUrl
+                                      sha256     = $prevExeSha.ToLowerInvariant()
+                                      size_bytes = $prevExeSize
+                                  }
+                              }
+                              Write-Host "[manifest] Preserved previous stable entry: $prevTag ($prevVer)"
+                          } else {
+                              Write-Warning "[manifest] Ignoring malformed previous stable entry in latest-manifest/latest.json"
+                          }
+                      }
+                  }
+              } catch {
+                  Write-Host "[manifest] No existing latest-manifest/latest.json found (expected on first run): $_"
+              } finally {
+                  if (Test-Path -LiteralPath $prevManifestPath) {
+                      Remove-Item -LiteralPath $prevManifestPath -Force -ErrorAction SilentlyContinue
+                  }
+              }
+          }
+
+          $entry = [ordered]@{
+              tag          = $tag
+              version      = $semver
+              prerelease   = [bool]$isPrerelease
+              published_at = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+              notes        = $notes
+              release_url  = "https://github.com/$repo/releases/tag/$tag"
+              exe          = [ordered]@{
+                  name       = $exeName
+                  url        = "https://github.com/$repo/releases/download/$tag/$exeName"
+                  sha256     = $exeSha256
+                  size_bytes = $exeSize
+              }
+          }
+
+          $stableEntry = if ($isPrerelease) { $previousStable } else { $entry }
+
+          $manifest = [ordered]@{
+              schema_version = 1
+              latest         = $entry
+              stable         = $stableEntry
+          }
+
+          $manifestJson = (($manifest | ConvertTo-Json -Depth 10) -replace "\r\n", "`n") + "`n"
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          $manifestPath = Join-Path (Get-Location).Path "latest.json"
+          [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+
+          $validated = Get-Content -LiteralPath $manifestPath -Raw -Encoding utf8 | ConvertFrom-Json
+          if ($validated.schema_version -ne 1 -or
+              [string]::IsNullOrWhiteSpace($validated.latest.tag) -or
+              [string]::IsNullOrWhiteSpace($validated.latest.version) -or
+              [string]::IsNullOrWhiteSpace($validated.latest.exe.name) -or
+              [string]::IsNullOrWhiteSpace($validated.latest.exe.url) -or
+              [string]::IsNullOrWhiteSpace($validated.latest.exe.sha256) -or
+              $validated.latest.exe.size_bytes -le 0) {
+              throw "Generated latest.json failed schema validation."
+          }
+          if (-not $isPrerelease -and $null -eq $validated.stable) {
+              throw "Generated latest.json must populate 'stable' for non-prerelease tags."
+          }
+          if ($null -ne $validated.stable) {
+              if ([string]::IsNullOrWhiteSpace($validated.stable.tag) -or
+                  [string]::IsNullOrWhiteSpace($validated.stable.version) -or
+                  [string]::IsNullOrWhiteSpace($validated.stable.exe.name) -or
+                  [string]::IsNullOrWhiteSpace($validated.stable.exe.url) -or
+                  [string]::IsNullOrWhiteSpace($validated.stable.exe.sha256) -or
+                  $validated.stable.exe.size_bytes -le 0) {
+                  throw "Generated latest.json 'stable' entry failed schema validation."
+              }
+          }
+          Write-Host "[manifest] Validated latest.json (tag=$($validated.latest.tag), version=$($validated.latest.version), prerelease=$($validated.latest.prerelease), sha256=$($validated.latest.exe.sha256), size=$($validated.latest.exe.size_bytes))"
+
+          $manifestTitle = "PUBGAutoRec Update Manifest"
+          $manifestNotes = "Automated floating update manifest for in-app updater (latest: $tag / $semver)."
+          $previousErrorPref = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view latest-manifest --repo "$repo" *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $previousErrorPref
+
+          if ($releaseExists) {
+              Write-Host "[manifest] Updating existing floating release 'latest-manifest'..."
+              gh release upload latest-manifest "$manifestPath" --repo "$repo" --clobber
+              if ($LASTEXITCODE -ne 0) {
+                  throw "gh release upload latest-manifest failed with exit code $LASTEXITCODE"
+              }
+              gh release edit latest-manifest --repo "$repo" --title "$manifestTitle" --notes "$manifestNotes" --prerelease=false --latest=false
+              if ($LASTEXITCODE -ne 0) {
+                  throw "gh release edit latest-manifest failed with exit code $LASTEXITCODE"
+              }
+          } else {
+              Write-Host "[manifest] Creating floating release 'latest-manifest'..."
+              gh release create latest-manifest "$manifestPath" --repo "$repo" --target "$env:GITHUB_SHA" --title "$manifestTitle" --notes "$manifestNotes" --prerelease=false --latest=false
+              if ($LASTEXITCODE -ne 0) {
+                  throw "gh release create latest-manifest failed with exit code $LASTEXITCODE"
+              }
+          }
