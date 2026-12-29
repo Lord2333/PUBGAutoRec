@@ -17,20 +17,20 @@
     - SHA256SUMS.txt (lowercase SHA-256 checksums for all emitted artifacts, LF line endings, UTF-8 without BOM)
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.3 -Variant all
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.4 -Variant all
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.3 -Variant lite -OutputDir .\release
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.4 -Variant lite -OutputDir .\release
 
 .EXAMPLE
     pwsh -File scripts/package-portable.ps1 -Variant obs
 
 .EXAMPLE
-    pwsh -File scripts/package-portable.ps1 -Version alpha0.3 -Variant plugins
+    pwsh -File scripts/package-portable.ps1 -Version alpha0.4 -Variant plugins
 #>
 
 param(
-    [string]$Version = "alpha0.3",
+    [string]$Version = "alpha0.4",
     [ValidateSet("all", "full", "lite", "obs", "plugins")]
     [string]$Variant = "all",
     [string]$OutputDir = "",
@@ -366,15 +366,22 @@ function Install-SlimObs {
         }
     }
 
-    # Verify critical OBS binaries & plugins remain intact
+    # Verify critical OBS binaries, WGC runtime, hardware encoder probes, plugins, and win-capture hooks remain intact
     $requiredObsFiles = @(
         "bin\64bit\obs64.exe",
+        "bin\64bit\libobs-winrt.dll",
+        "bin\64bit\obs-nvenc-test.exe",
+        "bin\64bit\obs-amf-test.exe",
+        "bin\64bit\obs-qsv-test.exe",
         "obs-plugins\64bit\obs-transitions.dll",
         "obs-plugins\64bit\obs-websocket.dll",
         "obs-plugins\64bit\win-capture.dll",
         "obs-plugins\64bit\win-wasapi.dll",
         "obs-plugins\64bit\obs-ffmpeg.dll",
-        "obs-plugins\64bit\obs-x264.dll"
+        "obs-plugins\64bit\obs-x264.dll",
+        "data\obs-plugins\win-capture\graphics-hook64.dll",
+        "data\obs-plugins\win-capture\inject-helper64.exe",
+        "data\obs-plugins\win-capture\get-graphics-offsets64.exe"
     )
     foreach ($relPath in $requiredObsFiles) {
         $full = Join-Path $TargetObsDir $relPath
@@ -685,8 +692,15 @@ if ($BuildPlugins) {
 $obsRequiredEntries = @(
     "obs-portable/portable_mode.txt",
     "obs-portable/bin/64bit/obs64.exe",
+    "obs-portable/bin/64bit/libobs-winrt.dll",
+    "obs-portable/bin/64bit/obs-nvenc-test.exe",
+    "obs-portable/bin/64bit/obs-amf-test.exe",
+    "obs-portable/bin/64bit/obs-qsv-test.exe",
     "obs-portable/obs-plugins/64bit/obs-transitions.dll",
     "obs-portable/obs-plugins/64bit/obs-websocket.dll",
+    "obs-portable/data/obs-plugins/win-capture/graphics-hook64.dll",
+    "obs-portable/data/obs-plugins/win-capture/inject-helper64.exe",
+    "obs-portable/data/obs-plugins/win-capture/get-graphics-offsets64.exe",
     "obs-portable/config/obs-studio/global.ini",
     "obs-portable/config/obs-studio/basic/scenes/PUBGAutoRec.json",
     "obs-portable/config/obs-studio/plugin_config/obs-websocket/config.json",

@@ -2,7 +2,47 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 规范记录重要变更。
 
-> **版本号映射规范**：对外展示的里程碑版本号与软件内部 SemVer 一一对应，例如 `alpha0.3` = `0.3.0-alpha.3`、`alpha0.2` = `0.2.0-alpha.2`、`alpha0.1` = `0.1.0-alpha.1`（统一同步于 Rust `Cargo.toml`、`package.json`、`tauri.conf.json` 与发布产物）。
+> **版本号映射规范**：对外展示的里程碑版本号与软件内部 SemVer 一一对应，例如 `alpha0.4` = `0.4.0-alpha.4`、`alpha0.3` = `0.3.0-alpha.3`、`alpha0.2` = `0.2.0-alpha.2`、`alpha0.1` = `0.1.0-alpha.1`（统一同步于 Rust `Cargo.toml`、`package.json`、`tauri.conf.json` 与发布产物）。
+
+---
+
+## [alpha0.4] (0.4.0-alpha.4) - 2026-12-29
+
+针对 `alpha0.3` 在 Windows 11 双显卡游戏本（RTX 4070 Laptop 1440p60 全屏）与 PUBG `2612.x` 真实回放中暴露的 4 类核心问题完成全面重构：根治 OBS「游戏窗口」「显示器捕获」黑屏并新增第 4 模式 **「窗口捕获 (WGC 无注入)」**，以真实 DXGI + OBS 原生硬件编码器探测、零 CUDA 3D 竞争预设与显式双显卡（Optimus/MUX）独显偏好大幅降低录屏开销，升级两阶段回放解析器兼容 `2612.x` `DBNO*`/战队前缀/`ReplaySummary0` 全零存根并加装缓存防误删铁律，修复顶栏与设置页标签栏布局，同时为 Windows 正式版补齐运行日志与内置 `agent.md` 的一键脱敏 `.zip` 诊断包导出。
+
+### 缺陷修复 (Fixed)
+
+- **OBS「游戏窗口」与「显示器捕获」黑屏根因修复 + 动态窗口/主屏发现**：
+  - 将 `PUBG_OBS_WINDOW` 更新为带真实尾部空格的 `PUBG#3A BATTLEGROUNDS :UnrealWindow:TslGame.exe`，并将默认匹配优先级改为 `priority: 0`（`WINDOW_PRIORITY_CLASS`），同步修复 `PUBG Game Capture` 与 Track 4 `PUBG Game Audio` 因 `WINDOW_PRIORITY_EXE` 忽略窗口类名而误锁辅助无画面窗口的问题；
+  - 为 `PUBG Display Capture`（`monitor_capture`）补齐静态兜底 `"monitor_id": "\\\\.\\DISPLAY1"`（杜绝 OBS `30.2.3` 默认 `"DUMMY"` 永久黑屏），并新增 `obs-websocket` v5 `GetInputPropertiesListPropertyItems` 动态主显示器发现（优先匹配 `@ 0,0` / `(Primary Monitor)` / `主显示器`）；
+  - 新增动态 PUBG 窗口发现（OBS 连接成功、PUBG 启动后 3s/8s/15s 延迟探测及模式切换时自动触发），自动兼容英文/中文客户端实时窗口标题，并通过 `SetInputSettings` 同步清零 `game_capture` 启动期 `error_acquiring` 标志。
+- **PUBG `2612.x` 真实回放解析 `0K / 0 片段` 根因修复与防误删缓存保护**：
+  - `pubg_demo.rs` 升级为两阶段自然数值排序解析器：Pass 1 汇聚全部 `ReplaySummary*` 并按 `(is_populated, time1_ms, numeric_suffix)` 择优终局快照，修复 `ReplaySummary0` 开局全零存根锁死 `kills = 0` 以及 `>= 10` 份摘要字典序错乱；
+  - 兼容 `2612.x` 击倒事件更名为 `DBNO*`（同步兼容 `groggy*`、`"group": "DBNO"` 与内层 `"bDBNO": true`）以及 `events/*.data` Base64 解码后明文 JSON 与 `-1` 移位 JSON 混合编码；
+  - 建立 **`NetId` → `MD5(NetId)`（校验 `PUBG.replayinfo.RecordUserId`）→ 去除首部 `[CLAN] ` 战队标签前缀的昵称** 三级身份匹配体系（严格保持 `player_nickname_override` 仅在 `RecordUserNickName` 为空时兜底），解决战队前缀击穿精确昵称匹配的问题；
+  - 修正组排团灭 `bAllDeadOrWin: true` 误判吃鸡 `#1`（仅在单排、无 `summary_rank`、有本人事件且无本人阵亡时才允许推断 `#1`），并在 `poll_demos` 中为 `PUBG.replayinfo` 4ms 落盘窗口补充重试保护；
+  - **`recorder_loop.rs` 防误删缓存铁律**：只要 `ReplaySummary` 明确报告 `kills > 0` 而匹配到的战斗事件为 `0`，严禁按「零事件对局」删除整局缓存原片，必须转为 `PreserveCacheError` 保留缓存、将粗剪队列标为可重试失败并引导导出诊断包排查。
+- **TopBar 布局与 SettingsModal 标签栏滚动条修复**：
+  - 将顶栏 **PUBG 进程状态胶囊**（`topbar-pubg-status`）从左侧品牌区移至右侧「缓存/素材统计」与「OBS 状态胶囊」之间，统一 `text-[12px]`、`whitespace-nowrap` 与视觉基线；
+  - 修复设置弹窗 Flexbox 收缩链（`Header` / `TabBar` / `Tab` / `Footer` 补齐 `shrink-0`，`TabBar` 增加 `overflow-y-hidden`，`TabBody` 增加 `min-h-0`），根治 WebView2 下 6 标签栏被压缩出现多余竖向滚动条与底部裁切的问题。
+
+### 新增功能 (Added)
+
+- **新增第 4 种捕获模式「窗口捕获 (WGC 无注入)」(`WindowWgc`)**：场景模板与运行期同步预置 `PUBG Window Capture`（`window_capture`、`method: 2` / `METHOD_WGC`、`priority: 0`、`cursor: true`、`client_area: true`），通过 Windows Graphics Capture 零 DLL 注入捕获 PUBG 窗口，无反作弊/覆盖层冲突且跨双显卡可用（Win11 自动隐藏黄框），非激活视频源置为 `visible: false` 零闲置开销；附着至缺少该源的旧外置 OBS 时不强杀/重启并给出清晰提示。
+- **真实 Windows DXGI + OBS 原生硬件编码器探测、零 3D 竞争低开销预设与双显卡（Optimus/MUX）优化（`gpu_probe.rs`）**：
+  - 废除虚假 `ffmpeg -encoders` 检测，改为动态加载 `dxgi.dll` 枚举真实 GPU 适配器并确定性分类独显/核显与双显卡笔记本（`is_hybrid_laptop`），联合 OBS `30.2.3` 原生探测程序（`obs-nvenc-test.exe` / `obs-amf-test.exe` / `obs-qsv-test.exe`，`lite` 包回退 DLL 加载校验）及 NVENC 黑名单（GT 1030 / MX 系列等），按 **`jim_nvenc -> h264_texture_amf -> obs_qsv11_v2 -> obs_x264`** 精准选择编码器，修复原 `"amd_amf_h264"` 不存在与 `"obs_qsv11"` 已废弃的问题；
+  - 录制预设全面升级为零 CUDA 3D 竞争低开销配置：`jim_nvenc` 使用 `CQP 22`、`preset2: "p3"`、`multipass: "disabled"`、`psycho_aq: false`、`lookahead: false`、`bf: 0`、`keyint_sec: 2`；同步优化 `h264_texture_amf`（`CQP 22 / speed / bf: 0`）、`obs_qsv11_v2`（`ICQ 22 / TU6 / bframes: 0`）与 `obs_x264`（`CRF 23 / superfast`）；启用 `game_capture` `limit_framerate: true` 消除 120Hz 双倍频拷贝，并在 `obs-templates/global.ini` 与运行期同步写入 `PreviewEnabled=false` 关闭隐性画布预览；
+  - 双显卡游戏本支持只读三源诊断（DXGI + `UserGpuPreferences` + 本次托管 OBS 新生成的 D3D11 日志），精准识别 OBS 核显错配与 `NV_ENC_ERR_UNSUPPORTED_DEVICE` CUDA 软读回退；在「设置 → 录制与热键」新增 **「显卡与编码器状态」** 卡片，托管便携 OBS 双显卡环境下提供显式 **「锁定便携 OBS 使用高性能独显」** 与 **「移除显卡偏好」**（仅写入/删除当前用户 `HKCU\Software\Microsoft\DirectX\UserGpuPreferences` 下规范化 Win32 路径单条键值，绝不静默污染网吧注册表，操作后对称优雅重启托管 OBS 并在重连后自动刷新状态）；双显卡下 `monitor_capture` 默认启用 `METHOD_WGC` 确保 4 种模式均可正常采集。
+- **Windows Release 全链路运行日志与一键脱敏 `.zip` 诊断包（`diagnostics.rs`）**：
+  - 升级 `init_tracing()` 为容错三路输出：优先写入内存 3,000 行环形缓冲 `TracingRingBuffer` 与防崩溃滚动文件 `<app_root>/logs/latest.log`（启动轮转至 `prev.log`，单会话 5 MB 硬上限不覆写上次崩溃日志），末位容错输出至 `stdout`，彻底解决 Windows 无控制台正式版日志丢失问题；
+  - 新增结构化会话台账 `SessionJournal`（环境硬件快照、OBS 生命周期与 `GetStats` 段起止基线丢帧采样、录屏段时长/体积/停止原因/处置、回放解析与粗剪明细、剪辑/导出/上传记录）与 7 类自动异常识别（`OBS_RUNNING_ON_IGPU`、`NVENC_CUDA_FALLBACK`、`SOFTWARE_X264_FALLBACK`、`HIGH_RENDER_OR_ENCODE_LAG`、`DEMO_KILLS_ZERO_EVENTS_GUARD_TRIGGERED`、`PUBG_REPLAY_DISABLED`、`OBS_DISCONNECTED_DURING_SESSION`）；
+  - 在「设置 → 关于」新增 **「运行日志与诊断包」** 卡片，支持「导出诊断包 (`.zip`)」与「快速导出到 `logs` 并打开」，输出 `PUBGAutoRec-diag-YYYYMMDD-HHMMSS.zip`（含精简 AI 排错指引 `agent.md`、`summary.json`、`config.sanitized.json`、`app.log`、可选 `prev.log` / `rough_cut_queue.json` / 脱敏便携 `obs-logs/*.txt`）；所有文本与 JSON 字符串叶子节点统一经过脱敏管道处理，严格抹除密码、Cookie/Token、推流密钥、Webhook URL、JWT 与 Windows 用户名路径，严禁读取插件密钥目录与音视频原片。
+
+### 打包与发布 (Packaging & CI)
+
+- **OBS `30.2.3` WGC / 硬件探测 / 游戏捕获钩子打包完整性校验**：`scripts/package-portable.ps1` 默认版本升级至 `alpha0.4`，在 `$requiredObsFiles` 与 `$obsRequiredEntries` 中新增全部 7 个关键 OBS 组件校验（`bin/64bit/libobs-winrt.dll`、`obs-nvenc-test.exe`、`obs-amf-test.exe`、`obs-qsv-test.exe` 以及 `data/obs-plugins/win-capture/{graphics-hook64.dll,inject-helper64.exe,get-graphics-offsets64.exe}`），继续保留 `obs-transitions.dll`、独立 `.exe`（`2 MB – 30 MB` 门禁）与 5 项 `SHA256SUMS.txt`。
+- **CI 模板守卫与版本默认升级**：`.github/workflows/build-windows.yml` 将 `RELEASE_VERSION` 回退默认值更新为 `alpha0.4`，在 Ubuntu `test` 任务新增 `obs-templates/global.ini`（`PreviewEnabled=false`）与 `obs-templates/scene-template.json`（`PUBG Window Capture`）自动校验，同步更新 Release Notes 并保持 `cargo clippy` 与浮动 `latest-manifest` 自动发布流水线完整运行。
+- **向后兼容 `alpha0.1` – `alpha0.3`**：`CaptureMode::WindowWgc`（`"window_wgc"`）与 `AppConfig` / `ParsedDemo` / `BootstrapState` 所有新增字段均启用 `#[serde(default)]`，老版本便携配置与素材无缝升级。
 
 ---
 

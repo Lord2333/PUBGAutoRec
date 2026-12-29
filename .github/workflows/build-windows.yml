@@ -51,6 +51,8 @@ jobs:
         run: |
           jq . plugins/webdav/plugin.json plugins/pan115/plugin.json plugins/bilibili/plugin.json plugins/douyin-assist/plugin.json obs-templates/scene-template.json > /dev/null
           jq . plugins/*/plugin.json obs-templates/scene-template.json > /dev/null
+          grep -q "PreviewEnabled=false" obs-templates/global.ini
+          grep -q "PUBG Window Capture" obs-templates/scene-template.json
 
       - name: Run Rust workspace tests (core, plugin SDK, and plugins)
         run: cargo test --workspace --exclude pubgautorec
@@ -72,7 +74,7 @@ jobs:
     permissions:
       contents: write
     env:
-      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.3' }}
+      RELEASE_VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'alpha0.4' }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -146,6 +148,14 @@ jobs:
           prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') || contains(github.ref_name, 'rc') }}
           generate_release_notes: true
           body: |
+            ## 版本亮点（`alpha0.4`）
+
+            - **OBS 4 种捕获模式（新增 WGC 无注入）与黑屏根治**：彻底修复「游戏窗口」与 Track 4 进程音频因 PUBG 尾部空格标题与 `WINDOW_PRIORITY_EXE` 导致的黑屏及「显示器捕获」缺少 `monitor_id` 导致的黑屏；新增第 4 模式 **「窗口捕获 (WGC 无注入)」**（`WindowWgc`，Win11 自动去黄框、零 DLL 注入、跨双显卡可用），并通过 `obs-websocket` v5 动态发现实时 PUBG 窗口与主显示器 `monitor_id`。
+            - **真实 DXGI + OBS 原生硬件编码器探测、零 3D 竞争预设与双显卡（Optimus/MUX）优化**：废除虚假 `ffmpeg -encoders` 检测，改为 Windows DXGI 适配器枚举 + OBS `30.2.3` 原生探测程序（`obs-nvenc-test.exe` / `obs-amf-test.exe` / `obs-qsv-test.exe`）+ NVENC 黑名单校验，修正编码器 ID（`jim_nvenc` / `h264_texture_amf` / `obs_qsv11_v2` / `obs_x264`）；关闭 NVENC `psycho_aq`/`lookahead`/`multipass` 并启用 `limit_framerate: true` 与 `PreviewEnabled=false` 大幅降低 1440p60 游戏掉帧；双显卡笔记本自动检测核显错配与非纹理回退，并在「设置 → 录制与热键」提供绝不静默污染注册表的显式「锁定便携 OBS 使用高性能独显 / 移除显卡偏好」开关。
+            - **PUBG `2612.x` 回放全兼容与防误删缓存铁律**：升级两阶段自然排序回放解析器，择优终局 `ReplaySummary` 解决 `ReplaySummary0` 全零存根锁死 `0K` 问题，全面兼容 `DBNO*`/`groggy*`/`kill*` 与 Base64 明文/`-1` 移位混合解码，建立 `NetId` → `MD5(NetId)` → 去战队标签 `[CLAN] ` 昵称三级身份匹配，修复组排团灭 `bAllDeadOrWin` 误判 `#1` 与 4ms 落盘竞态；新增「摘要有击杀但 0 战斗事件绝不删除缓存原片」防误删保护。
+            - **顶栏与设置页 UI 布局修复**：将顶栏 **PUBG 状态胶囊**移至右侧「缓存/素材」与「OBS 状态胶囊」之间并统一字号基线；彻底修复设置页 6 标签栏在任意窗口高度下出现竖向滚动条与底部裁切的问题。
+            - **Windows Release 运行日志与一键脱敏诊断包（`.zip` + `agent.md`）**：新增内存环形缓冲 + 防崩溃滚动日志（`logs/latest.log` / `prev.log`）+ 结构化 `SessionJournal` 与 7 类自动异常识别；在 **「设置 → 关于」** 一键导出严格脱敏的 `PUBGAutoRec-diag-YYYYMMDD-HHMMSS.zip`（内置面向 AI 排查的精简 `agent.md`、自动异常标记与可选脱敏便携 OBS 日志）。
+
             ## 下载说明（Windows 10/11 x64 绿色便携版）
 
             | 文件名 | 包含内容 | 适用场景 |
