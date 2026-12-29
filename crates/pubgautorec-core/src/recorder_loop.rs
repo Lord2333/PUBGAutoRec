@@ -11,12 +11,17 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::config::{AppConfig, ResolvedPaths};
+use crate::diagnostics::{
+    DemoRoughCutRecord, ObsStatsSample, RecordingSegmentRecord, SessionJournal,
+};
 use crate::ffmpeg::{audio_track_labels_for_count, probe_media_streams, run_rough_cut, MediaInfo};
 use crate::library::{write_match_manifest, MatchClip, MatchManifest};
-use crate::obs_controller::{ObsClient, ObsConnectionState};
+use crate::obs_controller::{
+    compute_segment_lag_delta, ObsClient, ObsConnectionState, ObsEncoder, ObsStats,
+};
 use crate::planner::{build_rough_cut_plan, partition_manual_marks, PlanInput, PlanOutput};
 use crate::pubg_demo::{
-    check_demo_readiness, format_match_folder_name, parse_demo_dir, DemoReadiness,
+    check_demo_readiness, format_match_folder_name, parse_demo_dir, DemoReadiness, EventType,
 };
 use crate::pubg_settings::{
     check_and_fix_pubg_replay_on_startup, inspect_pubg_replay_setting,
@@ -32,6 +37,9 @@ pub const TAIL_DEMO_GRACE_MS: i64 = 15_000;
 /// Maximum number of 250ms polls (10s total) to wait for OBS to finish flushing
 /// the MP4 `moov` atom after `StopRecord` returns.
 pub const MEDIA_READY_MAX_POLLS: usize = 40;
+
+/// Periodic OBS `GetStats` sampling interval while a recording segment is active (30s).
+pub const STATS_SAMPLE_INTERVAL_MS: i64 = 30_000;
 
 const MEDIA_READY_POLL_MS: u64 = 250;
 const POST_EXIT_REPLAY_RECHECK_DELAY_MS: i64 = 2_000;
@@ -162,7 +170,10 @@ enum BatchOutcome {
     NoEvents,
     /// All planned clips cut, verified non-empty, `events.json` written and verified,
     /// zero out-of-range events. Safe to delete cache if configured.
-    VerifiedCreated,
+    VerifiedCreated {
+        output_dir: String,
+        generated_clips: usize,
+    },
     /// Any error, 0-byte/missing clip, manifest write failure, or out-of-range event occurred.
     /// Cache file MUST NOT be deleted.
     PreserveCacheError(String),
@@ -182,11 +193,21 @@ struct BatchMetadata {
 }
 
 #[derive(Debug, Clone)]
+struct ActiveSegmentState {
+    segment_id: String,
+    trigger_source: String,
+    started_at_ms: i64,
+    start_stats: Option<ObsStats>,
+    last_stats_sample_ms: i64,
+}
+
+#[derive(Debug, Clone)]
 struct PendingTailRecording {
     cache_path: PathBuf,
     rec_start_ms: i64,
     manual_marks_ms: Vec<i64>,
     stopped_at_ms: i64,
+    segment_id: String,
 }
 
 /// Core auto-recording & post-match verified rough-cut state machine.
@@ -196,10 +217,13 @@ pub struct RecorderCoordinator<O: ObsClient, E: SystemEnv> {
     config: AppConfig,
     paths: ResolvedPaths,
     queue: Arc<StdMutex<RoughCutQueueStore>>,
+    journal: Arc<StdMutex<SessionJournal>>,
     tx: broadcast::Sender<RecorderEvent>,
 
+    active_encoder: ObsEncoder,
     obs_state: ObsConnectionState,
     recording_start_utc_ms: Option<i64>,
+    active_segment: Option<ActiveSegmentState>,
     manual_recording_active: bool,
     user_suppressed_auto_record: bool,
     manual_marks_ms: Vec<i64>,
@@ -224,6 +248,28 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         queue: Arc<StdMutex<RoughCutQueueStore>>,
         tx: broadcast::Sender<RecorderEvent>,
     ) -> Self {
+        Self::with_journal(
+            obs,
+            env,
+            config,
+            paths,
+            queue,
+            Arc::new(StdMutex::new(SessionJournal::default())),
+            tx,
+        )
+    }
+
+    /// Creates a [`RecorderCoordinator`] sharing an application-wide [`SessionJournal`]
+    /// for recording OBS `GetStats` deltas, segment metadata, and rough-cut diagnostics.
+    pub fn with_journal(
+        obs: Arc<O>,
+        env: Arc<E>,
+        config: AppConfig,
+        paths: ResolvedPaths,
+        queue: Arc<StdMutex<RoughCutQueueStore>>,
+        journal: Arc<StdMutex<SessionJournal>>,
+        tx: broadcast::Sender<RecorderEvent>,
+    ) -> Self {
         let seen_demos = snapshot_demo_dirs(paths.demos_dir.as_deref());
         Self {
             obs,
@@ -231,9 +277,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             config,
             paths,
             queue,
+            journal,
             tx,
+            active_encoder: ObsEncoder::ObsX264,
             obs_state: ObsConnectionState::Idle,
             recording_start_utc_ms: None,
+            active_segment: None,
             manual_recording_active: false,
             user_suppressed_auto_record: false,
             manual_marks_ms: Vec::new(),
@@ -246,6 +295,11 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             seen_demos,
             demo_retries: HashMap::new(),
         }
+    }
+
+    /// Sets the active OBS encoder recorded into subsequent [`RecordingSegmentRecord`] entries.
+    pub fn set_active_encoder(&mut self, encoder: ObsEncoder) {
+        self.active_encoder = encoder;
     }
 
     pub fn current_obs_state(&self) -> ObsConnectionState {
@@ -272,11 +326,15 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
     /// finalizes the MP4 `moov` atom and preserves the raw cache file intact.
     pub async fn stop_recording_for_exit(&mut self) -> Result<(), AppError> {
         if self.recording_start_utc_ms.is_some() {
-            let _ = self.stop_recording().await?;
+            let _ = self.stop_recording("app_exit").await?;
             self.manual_recording_active = false;
         }
         // Drop any parked tail reference without deleting its cache file on disk.
-        self.pending_tail_recording = None;
+        if let Some(tail) = self.pending_tail_recording.take() {
+            self.update_segment(Some(&tail.segment_id), &tail.cache_path, |seg| {
+                seg.disposition = "preserved_config".to_string();
+            });
+        }
         self.post_exit_replay_recheck_at_ms = None;
         Ok(())
     }
@@ -328,7 +386,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             job.message = "正在重试粗剪...".to_string();
             self.persist_and_emit_job(&mut job);
 
-            self.run_demo_rough_cut_job(&cache_path, &demo_dir, rec_start_ms, &marks, job)
+            self.run_demo_rough_cut_job(&cache_path, &demo_dir, rec_start_ms, &marks, job, None)
                 .await
         } else {
             // Never delete a preserved cache MP4 when retrying a failed job that had
@@ -348,7 +406,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             job.message = "正在重试手动标记粗剪...".to_string();
             self.persist_and_emit_job(&mut job);
 
-            self.run_manual_rough_cut_job(&cache_path, rec_start_ms, &marks, job)
+            self.run_manual_rough_cut_job(&cache_path, rec_start_ms, &marks, job, None)
                 .await
         }
     }
@@ -367,18 +425,19 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
     /// Manually starts or stops OBS recording from the UI toggle button.
     pub async fn toggle_manual_recording(&mut self) -> Result<(), AppError> {
         if self.recording_start_utc_ms.is_some() {
-            let (cache_path, rec_start_ms, marks) = self.stop_recording().await?;
+            let (cache_path, rec_start_ms, marks, segment_id) =
+                self.stop_recording("manual_stop").await?;
             self.manual_recording_active = false;
             if self.env.is_pubg_running() {
                 // Respect manual stop during the current PUBG run until PUBG restarts
                 // or the user manually starts recording again.
                 self.user_suppressed_auto_record = true;
             }
-            self.finalize_manual_segment(&cache_path, rec_start_ms, &marks)
+            self.finalize_manual_segment(&cache_path, rec_start_ms, &marks, Some(&segment_id))
                 .await;
         } else {
             self.user_suppressed_auto_record = false;
-            self.start_recording().await?;
+            self.start_recording("manual").await?;
             self.manual_recording_active = true;
         }
         Ok(())
@@ -410,6 +469,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
 
         // 0. Broadcast PUBG process state transitions.
         if pubg_running != self.pubg_running_prev {
+            info!(pubg_running, "PUBG process state changed (TslGame.exe)");
             self.emit(RecorderEvent::PubgStatusChanged(pubg_running));
         }
 
@@ -436,7 +496,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             && self.recording_start_utc_ms.is_none()
             && !self.user_suppressed_auto_record
         {
-            self.start_recording().await?;
+            self.start_recording("auto_pubg").await?;
         }
 
         // 3. Poll `demos_dir` for unseen subdirectories BEFORE game-exit parking,
@@ -449,7 +509,8 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         if !pubg_running && self.pubg_running_prev {
             let had_session_demo = self.pubg_session_demo_detected;
             if self.recording_start_utc_ms.is_some() {
-                let (cache_path, rec_start_ms, marks) = self.stop_recording().await?;
+                let (cache_path, rec_start_ms, marks, segment_id) =
+                    self.stop_recording("pubg_exit").await?;
                 if let Some(previous_tail) = self.pending_tail_recording.take() {
                     self.finalize_expired_tail_recording(previous_tail, pubg_running, now_ms)
                         .await;
@@ -459,6 +520,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                     rec_start_ms,
                     manual_marks_ms: marks,
                     stopped_at_ms: now_ms,
+                    segment_id,
                 });
             } else if !had_session_demo && self.pending_tail_recording.is_none() {
                 self.post_exit_replay_recheck_at_ms =
@@ -506,6 +568,9 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             if let Some(session_start) = self.pubg_session_start_ms {
                 if now_ms.saturating_sub(session_start) >= NO_DEMO_WARN_MS {
                     self.no_demo_warning_emitted = true;
+                    warn!(
+                        "PUBG running >15m without any new Demos detected; emitting replay warning"
+                    );
                     self.emit(RecorderEvent::Warning(
                         "PUBG 已运行超过 15 分钟但未检测到新回放（Demos），请确认已在 PUBG 设置中开启回放录制。"
                             .to_string(),
@@ -521,18 +586,41 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                     .saturating_mul(60)
                     .saturating_mul(1000);
                 if now_ms.saturating_sub(rec_start_ms) >= max_segment_ms {
-                    let (cache_path, started_ms, marks) = self.stop_recording().await?;
+                    let (cache_path, started_ms, marks, segment_id) =
+                        self.stop_recording("rotation").await?;
 
                     // Immediately start a fresh recording segment before rough-cutting the old one.
-                    if let Err(e) = self.start_recording().await {
+                    if let Err(e) = self.start_recording("rolling_rotation").await {
                         self.emit(RecorderEvent::Error(format!(
                             "缓存分段轮换后重新启动 OBS 录制失败：{}",
                             e
                         )));
                     }
 
-                    self.finalize_manual_segment(&cache_path, started_ms, &marks)
-                        .await;
+                    self.finalize_manual_segment(
+                        &cache_path,
+                        started_ms,
+                        &marks,
+                        Some(&segment_id),
+                    )
+                    .await;
+                }
+            }
+        }
+
+        // 7. Periodic OBS `GetStats` sampling every 30s while actively recording.
+        if let Some(last_sample_ms) = self
+            .active_segment
+            .as_ref()
+            .map(|seg| seg.last_stats_sample_ms)
+        {
+            if now_ms.saturating_sub(last_sample_ms) >= STATS_SAMPLE_INTERVAL_MS {
+                let periodic_stats = self.obs.get_stats().await.ok();
+                if let Some(seg) = self.active_segment.as_mut() {
+                    seg.last_stats_sample_ms = now_ms;
+                }
+                if let Some(stats) = periodic_stats {
+                    self.record_stats_sample(now_ms, "periodic", stats);
                 }
             }
         }
@@ -543,6 +631,44 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
 
     fn emit(&self, event: RecorderEvent) {
         let _ = self.tx.send(event);
+    }
+
+    fn record_stats_sample(&self, timestamp_ms: i64, phase: &str, stats: ObsStats) {
+        if let Ok(mut guard) = self.journal.lock() {
+            guard.record_obs_stats(ObsStatsSample {
+                timestamp_ms,
+                phase: phase.to_string(),
+                stats,
+            });
+        }
+    }
+
+    fn record_demo_rough_cut(&self, record: DemoRoughCutRecord) {
+        if let Ok(mut guard) = self.journal.lock() {
+            guard.record_demo_rough_cut(record);
+        }
+    }
+
+    fn update_segment<F>(&self, segment_id: Option<&str>, cache_path: &Path, updater: F)
+    where
+        F: FnOnce(&mut RecordingSegmentRecord),
+    {
+        if let Ok(mut guard) = self.journal.lock() {
+            if let Some(id) = segment_id {
+                guard.update_segment_by_id(id, updater);
+                return;
+            }
+            if let Some(file_name) = cache_path.file_name().and_then(|n| n.to_str()) {
+                if let Some(seg) = guard
+                    .recording_segments
+                    .iter_mut()
+                    .rev()
+                    .find(|s| s.file_name == file_name)
+                {
+                    updater(seg);
+                }
+            }
+        }
     }
 
     fn persist_and_emit_job(&self, job: &mut RoughCutJobRecord) {
@@ -567,29 +693,157 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         }
     }
 
-    async fn start_recording(&mut self) -> Result<(), AppError> {
+    async fn start_recording(&mut self, trigger_source: &str) -> Result<(), AppError> {
         let started_at_utc_ms = self.obs.start_record().await?;
+        let sample_ts_ms = self.env.now_utc_ms();
+        let start_stats = self.obs.get_stats().await.ok();
+        let segment_id = Uuid::new_v4().to_string();
+
+        if let Some(ref stats) = start_stats {
+            self.record_stats_sample(sample_ts_ms, "start", stats.clone());
+        }
+
         self.recording_start_utc_ms = Some(started_at_utc_ms);
+        self.active_segment = Some(ActiveSegmentState {
+            segment_id: segment_id.clone(),
+            trigger_source: trigger_source.to_string(),
+            started_at_ms: started_at_utc_ms,
+            start_stats,
+            last_stats_sample_ms: sample_ts_ms,
+        });
         self.manual_marks_ms.clear();
         self.set_obs_state(ObsConnectionState::Recording { started_at_utc_ms });
+
+        info!(
+            segment_id = %segment_id,
+            trigger_source = trigger_source,
+            started_at_utc_ms,
+            capture_mode = ?self.config.capture_mode,
+            encoder = self.active_encoder.as_obs_id(),
+            "OBS recording started"
+        );
         Ok(())
     }
 
-    async fn stop_recording(&mut self) -> Result<(PathBuf, i64, Vec<i64>), AppError> {
+    async fn stop_recording(
+        &mut self,
+        stop_reason: &str,
+    ) -> Result<(PathBuf, i64, Vec<i64>, String), AppError> {
         let rec_start_ms = self
             .recording_start_utc_ms
             .ok_or_else(|| AppError::Obs("OBS is not currently recording".to_string()))?;
+
+        let end_stats = self.obs.get_stats().await.ok();
         let cache_path = self.obs.stop_record().await?;
+        let stopped_at_ms = self.env.now_utc_ms();
+
         self.recording_start_utc_ms = None;
         let marks = std::mem::take(&mut self.manual_marks_ms);
+        let active_seg = self.active_segment.take();
         self.set_obs_state(ObsConnectionState::Idle);
-        Ok((cache_path, rec_start_ms, marks))
+
+        if let Some(ref stats) = end_stats {
+            self.record_stats_sample(stopped_at_ms, "stop", stats.clone());
+        }
+
+        let (segment_id, trigger_source, started_at_ms, start_stats) = match active_seg {
+            Some(seg) => (
+                seg.segment_id,
+                seg.trigger_source,
+                seg.started_at_ms,
+                seg.start_stats,
+            ),
+            None => (
+                Uuid::new_v4().to_string(),
+                "unknown".to_string(),
+                rec_start_ms,
+                None,
+            ),
+        };
+
+        let (
+            render_skipped_delta,
+            render_total_delta,
+            render_lag_pct,
+            output_skipped_delta,
+            output_total_delta,
+            encode_lag_pct,
+        ) = match (start_stats.as_ref(), end_stats.as_ref()) {
+            (Some(start), Some(end)) => {
+                let delta = compute_segment_lag_delta(start, end);
+                (
+                    delta.render_skipped_delta,
+                    delta.render_total_delta,
+                    delta.render_lag_pct,
+                    delta.output_skipped_delta,
+                    delta.output_total_delta,
+                    delta.encode_lag_pct,
+                )
+            }
+            _ => (0, 0, 0.0, 0, 0, 0.0),
+        };
+
+        let wall_duration_sec =
+            (stopped_at_ms.saturating_sub(started_at_ms).max(0) as f64) / 1000.0;
+        let file_name = cache_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let file_size_bytes = fs::metadata(&cache_path).ok().map(|m| m.len()).unwrap_or(0);
+        let initial_disposition = match stop_reason {
+            "demo_ready" => "paired_demo",
+            "pubg_exit" => "pending_tail",
+            "app_exit" => "preserved_config",
+            _ => "manual_cut",
+        }
+        .to_string();
+
+        if let Ok(mut guard) = self.journal.lock() {
+            guard.record_segment(RecordingSegmentRecord {
+                segment_id: segment_id.clone(),
+                trigger_source: trigger_source.clone(),
+                started_at_ms,
+                stopped_at_ms,
+                wall_duration_sec,
+                stop_reason: stop_reason.to_string(),
+                file_name: file_name.clone(),
+                file_size_bytes,
+                probed_duration_sec: None,
+                audio_track_count: None,
+                manual_marks_count: marks.len(),
+                capture_mode: self.config.capture_mode,
+                encoder: self.active_encoder,
+                render_skipped_delta,
+                render_total_delta,
+                render_lag_pct,
+                output_skipped_delta,
+                output_total_delta,
+                encode_lag_pct,
+                disposition: initial_disposition,
+            });
+        }
+
+        info!(
+            segment_id = %segment_id,
+            trigger_source = %trigger_source,
+            stop_reason = stop_reason,
+            wall_duration_sec,
+            file_name = %file_name,
+            file_size_bytes,
+            manual_marks = marks.len(),
+            render_lag_pct,
+            encode_lag_pct,
+            "OBS recording stopped"
+        );
+
+        Ok((cache_path, rec_start_ms, marks, segment_id))
     }
 
     /// Waits for OBS to finish flushing the recorded MP4 (including the trailing `moov` atom)
     /// by checking that file size is non-zero and unchanged across 2 consecutive polls and
     /// `probe_media_streams` returns a finite duration > 0.
-    async fn wait_for_media_ready(&self, cache_path: &Path) -> Result<MediaInfo, AppError> {
+    async fn wait_for_media_ready(&self, cache_path: &Path) -> Result<(MediaInfo, u64), AppError> {
         let mut last_size: Option<u64> = None;
         let mut last_err: Option<AppError> = None;
 
@@ -601,7 +855,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                             Ok(info)
                                 if info.duration_sec.is_finite() && info.duration_sec > 0.0 =>
                             {
-                                return Ok(info);
+                                return Ok((info, size));
                             }
                             Ok(info) => {
                                 last_err = Some(AppError::Ffmpeg(format!(
@@ -654,6 +908,14 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             == Some(false);
 
         if replay_disabled && tail.manual_marks_ms.is_empty() {
+            warn!(
+                segment_id = %tail.segment_id,
+                cache_path = %tail.cache_path.display(),
+                "Preserving expired tail recording because PUBG Replay is disabled"
+            );
+            self.update_segment(Some(&tail.segment_id), &tail.cache_path, |seg| {
+                seg.disposition = "preserved_error".to_string();
+            });
             let label = tail
                 .cache_path
                 .file_stem()
@@ -690,8 +952,13 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             return;
         }
 
-        self.finalize_manual_segment(&tail.cache_path, tail.rec_start_ms, &tail.manual_marks_ms)
-            .await;
+        self.finalize_manual_segment(
+            &tail.cache_path,
+            tail.rec_start_ms,
+            &tail.manual_marks_ms,
+            Some(&tail.segment_id),
+        )
+        .await;
 
         // If PUBG Replay was disabled while the player still had F8 marks, we already cut
         // their manual highlights above; also auto-fix/alert so future BR matches generate Demos.
@@ -733,14 +1000,16 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
 
             match check_demo_readiness(&demo_dir) {
                 DemoReadiness::NotReady(reason) => {
-                    // PUBG creates `PUBG.replayinfo` with `bIsLive=true` at match START and only
-                    // flips it to `bIsLive=false` when the match ENDS (15-35 min later). Never
-                    // count retries or blacklist an actively recording live match while PUBG runs.
-                    if pubg_running && reason.contains("bIsLive=true") {
+                    // PUBG creates `PUBG.replayinfo` with `bIsLive=true` at match START (and only
+                    // flips it to `bIsLive=false` 15-35 min later) and has a ~4ms flush window
+                    // where `PUBG.replayinfo` may transiently not exist or contain half-flushed JSON.
+                    // Never increment retries or blacklist while PUBG is actively running.
+                    if pubg_running && is_transient_live_or_flush_not_ready(&reason) {
                         self.demo_retries.remove(&demo_dir);
                         debug!(
-                            "Demo {} is still live while PUBG is running; waiting without retry penalty",
-                            demo_dir.display()
+                            "Demo {} not yet finalized while PUBG is running ({}); waiting without retry penalty",
+                            demo_dir.display(),
+                            reason
                         );
                         continue;
                     }
@@ -757,6 +1026,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                     if *retries >= MAX_DEMO_READINESS_RETRIES {
                         self.seen_demos.insert(demo_dir.clone());
                         self.demo_retries.remove(&demo_dir);
+                        warn!(
+                            demo_dir = %demo_dir.display(),
+                            retries = MAX_DEMO_READINESS_RETRIES,
+                            reason = %reason,
+                            "Skipping PUBG demo after repeated NotReady checks"
+                        );
                         self.emit(RecorderEvent::Warning(format!(
                             "PUBG 回放目录 {} 连续 {} 次未就绪（{}），已跳过自动粗剪。",
                             demo_dir.display(),
@@ -767,37 +1042,56 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 }
                 DemoReadiness::Ready => {
                     self.demo_retries.remove(&demo_dir);
+                    info!(
+                        demo_dir = %demo_dir.display(),
+                        pubg_running,
+                        "PUBG replay demo became Ready"
+                    );
 
-                    let (cache_path, rec_start_ms, marks) =
-                        if let Some(tail) = self.pending_tail_recording.take() {
-                            self.seen_demos.insert(demo_dir.clone());
-                            (tail.cache_path, tail.rec_start_ms, tail.manual_marks_ms)
-                        } else if self.recording_start_utc_ms.is_some() {
-                            // Stop OBS recording first; only mark demo seen once stop succeeds.
-                            let stopped = self.stop_recording().await?;
-                            self.seen_demos.insert(demo_dir.clone());
+                    let (cache_path, rec_start_ms, marks, segment_id) = if let Some(tail) =
+                        self.pending_tail_recording.take()
+                    {
+                        self.seen_demos.insert(demo_dir.clone());
+                        self.update_segment(Some(&tail.segment_id), &tail.cache_path, |seg| {
+                            seg.disposition = "paired_demo".to_string();
+                        });
+                        (
+                            tail.cache_path,
+                            tail.rec_start_ms,
+                            tail.manual_marks_ms,
+                            Some(tail.segment_id),
+                        )
+                    } else if self.recording_start_utc_ms.is_some() {
+                        // Stop OBS recording first; only mark demo seen once stop succeeds.
+                        let (cache_path, rec_start_ms, marks, seg_id) =
+                            self.stop_recording("demo_ready").await?;
+                        self.seen_demos.insert(demo_dir.clone());
 
-                            // Immediately restart OBS recording for the next match if PUBG is still running.
-                            if pubg_running
-                                && (self.config.auto_record_on_pubg || self.manual_recording_active)
-                                && !self.user_suppressed_auto_record
-                            {
-                                if let Err(e) = self.start_recording().await {
-                                    self.emit(RecorderEvent::Error(format!(
-                                        "完局后重新开启 OBS 录制失败：{}",
-                                        e
-                                    )));
-                                }
+                        // Immediately restart OBS recording for the next match if PUBG is still running.
+                        if pubg_running
+                            && (self.config.auto_record_on_pubg || self.manual_recording_active)
+                            && !self.user_suppressed_auto_record
+                        {
+                            if let Err(e) = self.start_recording("post_match").await {
+                                self.emit(RecorderEvent::Error(format!(
+                                    "完局后重新开启 OBS 录制失败：{}",
+                                    e
+                                )));
                             }
-                            stopped
-                        } else {
-                            self.seen_demos.insert(demo_dir.clone());
-                            self.emit(RecorderEvent::Warning(format!(
-                                "检测到已完成的 PUBG 回放 {}，但当前未在录屏，已跳过粗剪。",
-                                demo_dir.display()
-                            )));
-                            continue;
-                        };
+                        }
+                        (cache_path, rec_start_ms, marks, Some(seg_id))
+                    } else {
+                        self.seen_demos.insert(demo_dir.clone());
+                        warn!(
+                            demo_dir = %demo_dir.display(),
+                            "Ready PUBG replay detected while OBS was not recording; skipping rough-cut"
+                        );
+                        self.emit(RecorderEvent::Warning(format!(
+                            "检测到已完成的 PUBG 回放 {}，但当前未在录屏，已跳过粗剪。",
+                            demo_dir.display()
+                        )));
+                        continue;
+                    };
 
                     let now_ms = self.env.now_utc_ms();
                     let initial_label = demo_dir
@@ -825,7 +1119,14 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                     self.persist_and_emit_job(&mut job);
 
                     let _ = self
-                        .run_demo_rough_cut_job(&cache_path, &demo_dir, rec_start_ms, &marks, job)
+                        .run_demo_rough_cut_job(
+                            &cache_path,
+                            &demo_dir,
+                            rec_start_ms,
+                            &marks,
+                            job,
+                            segment_id.as_deref(),
+                        )
                         .await;
                     return Ok(true);
                 }
@@ -842,20 +1143,39 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         rec_start_ms: i64,
         marks: &[i64],
         mut job: RoughCutJobRecord,
+        segment_id: Option<&str>,
     ) -> Result<(), AppError> {
+        let dir_name = demo_dir_name(demo_dir);
+
         // 1. Wait for OBS to finish writing MP4 moov atom & probe audio stream count.
         job.phase = RoughCutPhase::WaitingFile;
         job.message = "等待 OBS 录屏原片完成写盘...".to_string();
         self.persist_and_emit_job(&mut job);
 
-        let media_info = match self.wait_for_media_ready(cache_path).await {
-            Ok(info) => info,
+        let (media_info, file_size_bytes) = match self.wait_for_media_ready(cache_path).await {
+            Ok(ready) => ready,
             Err(e) => {
                 let msg = format!(
                     "探测缓存原片 {} 信息失败（已保留缓存原片）：{}",
                     cache_path.display(),
                     e
                 );
+                warn!(
+                    demo_dir = %dir_name,
+                    cache_path = %cache_path.display(),
+                    error = %e,
+                    "Media readiness probe failed; preserving cache"
+                );
+                self.update_segment(segment_id, cache_path, |seg| {
+                    seg.disposition = "preserved_error".to_string();
+                });
+                self.record_demo_rough_cut(DemoRoughCutRecord {
+                    timestamp_ms: self.env.now_utc_ms(),
+                    demo_dir_name: dir_name,
+                    parse_error: Some(msg.clone()),
+                    cache_action: "preserved_error".to_string(),
+                    ..DemoRoughCutRecord::default()
+                });
                 job.phase = RoughCutPhase::Failed;
                 job.message = msg.clone();
                 self.persist_and_emit_job(&mut job);
@@ -864,6 +1184,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             }
         };
         let video_duration_sec = media_info.duration_sec;
+
+        self.update_segment(segment_id, cache_path, |seg| {
+            seg.file_size_bytes = file_size_bytes;
+            seg.probed_duration_sec = Some(media_info.duration_sec);
+            seg.audio_track_count = Some(media_info.audio_stream_count);
+        });
 
         // 2. Parse PUBG Demo metadata & events.
         job.phase = RoughCutPhase::Parsing;
@@ -880,6 +1206,22 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                     cache_path.display(),
                     e
                 );
+                warn!(
+                    demo_dir = %dir_name,
+                    cache_path = %cache_path.display(),
+                    error = %e,
+                    "parse_demo_dir failed; preserving cache"
+                );
+                self.update_segment(segment_id, cache_path, |seg| {
+                    seg.disposition = "preserved_error".to_string();
+                });
+                self.record_demo_rough_cut(DemoRoughCutRecord {
+                    timestamp_ms: self.env.now_utc_ms(),
+                    demo_dir_name: dir_name,
+                    parse_error: Some(e.to_string()),
+                    cache_action: "preserved_error".to_string(),
+                    ..DemoRoughCutRecord::default()
+                });
                 job.phase = RoughCutPhase::Failed;
                 job.message = msg.clone();
                 self.persist_and_emit_job(&mut job);
@@ -887,6 +1229,27 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 return Err(AppError::Other(msg));
             }
         };
+
+        let knockout_count = parsed
+            .events
+            .iter()
+            .filter(|e| e.event_type == EventType::Knockout)
+            .count();
+        let kill_count = parsed
+            .events
+            .iter()
+            .filter(|e| e.event_type == EventType::Kill)
+            .count();
+        let knocked_count = parsed
+            .events
+            .iter()
+            .filter(|e| e.event_type == EventType::Knocked)
+            .count();
+        let death_count = parsed
+            .events
+            .iter()
+            .filter(|e| e.event_type == EventType::Death)
+            .count();
 
         let br_folder_name = format_match_folder_name(
             parsed.started_at_ms,
@@ -897,6 +1260,56 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         job.map_name = parsed.map_name.clone();
         job.label = br_folder_name.clone();
 
+        // ANTI-DATA-LOSS GUARD: if ReplaySummary reported kills > 0 but 0 combat events
+        // matched, NEVER treat the match as a zero-event game or delete the raw cache MP4.
+        if parsed.kills > 0 && parsed.events.is_empty() {
+            let msg = format!(
+                "检测到本局摘要有 {} 个击杀，但未匹配到战斗事件，已保留缓存原片防止误删，请在设置→关于导出诊断包排查",
+                parsed.kills
+            );
+            warn!(
+                demo_dir = %dir_name,
+                match_id = %parsed.match_id,
+                cache_path = %cache_path.display(),
+                kills = parsed.kills,
+                summary_kills = ?parsed.summary_kills,
+                identity_tier = ?parsed.identity_tier,
+                "Anti-data-loss guard triggered: summary kills > 0 with 0 matched combat events; preserving raw cache"
+            );
+            self.record_demo_rough_cut(DemoRoughCutRecord {
+                timestamp_ms: self.env.now_utc_ms(),
+                demo_dir_name: dir_name,
+                match_id: parsed.match_id.clone(),
+                map_raw: parsed.map_raw.clone(),
+                map_name: parsed.map_name.clone(),
+                mode: parsed.mode.clone(),
+                player_name: parsed.player_name.clone(),
+                identity_tier: parsed.identity_tier.clone(),
+                summary_kills: parsed.summary_kills,
+                knockout_count,
+                kill_count,
+                knocked_count,
+                death_count,
+                rank: parsed.rank,
+                match_duration_sec: parsed.match_duration_sec,
+                parse_error: Some(msg.clone()),
+                planned_clips: 0,
+                out_of_range_events: 0,
+                orphan_marks: 0,
+                generated_clips: 0,
+                output_dir: None,
+                cache_action: "preserved_kills_zero_events".to_string(),
+            });
+            self.update_segment(segment_id, cache_path, |seg| {
+                seg.disposition = "preserved_error".to_string();
+            });
+            job.phase = RoughCutPhase::Failed;
+            job.message = msg.clone();
+            self.persist_and_emit_job(&mut job);
+            self.emit(RecorderEvent::Error(msg.clone()));
+            return Err(AppError::Other(msg));
+        }
+
         // Partition F8 marks into in-match BR marks vs pre-BR orphan marks (TDM/Arcade/Lobby).
         let (in_match_marks, orphan_marks) = partition_manual_marks(
             rec_start_ms,
@@ -904,6 +1317,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             parsed.match_duration_sec,
             marks,
         );
+        let orphan_marks_count = orphan_marks.len();
 
         let orphan_batch = if !orphan_marks.is_empty() {
             let pre_br_span_sec =
@@ -977,10 +1391,29 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             match_duration_sec: parsed.match_duration_sec,
         };
 
-        let total_clips =
-            (orphan_batch.as_ref().map_or(0, |(p, _)| p.clips.len()) + br_plan.clips.len()) as u32;
+        let planned_clips =
+            orphan_batch.as_ref().map_or(0, |(p, _)| p.clips.len()) + br_plan.clips.len();
+        let out_of_range_events = orphan_batch
+            .as_ref()
+            .map_or(0, |(p, _)| p.out_of_range_events)
+            + br_plan.out_of_range_events;
+        let total_clips = planned_clips as u32;
         job.total_clips = total_clips;
         job.completed_clips = 0;
+
+        info!(
+            demo_dir = %dir_name,
+            match_id = %parsed.match_id,
+            map_name = %parsed.map_name,
+            kills = parsed.kills,
+            summary_kills = ?parsed.summary_kills,
+            identity_tier = ?parsed.identity_tier,
+            events = parsed.events.len(),
+            planned_clips,
+            out_of_range_events,
+            orphan_marks = orphan_marks_count,
+            "Parsed PUBG replay and built rough-cut plan"
+        );
 
         if total_clips > 0 {
             job.phase = RoughCutPhase::Cutting;
@@ -1001,8 +1434,28 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             .export_clip_batch(cache_path, &br_plan, br_meta, media_info, &mut job)
             .await;
 
+        let mut output_dir: Option<String> = None;
+        let mut generated_clips: usize = 0;
+        if let BatchOutcome::VerifiedCreated {
+            output_dir: ref dir,
+            generated_clips: count,
+        } = orphan_outcome
+        {
+            output_dir = Some(dir.clone());
+            generated_clips += count;
+        }
+        if let BatchOutcome::VerifiedCreated {
+            output_dir: ref dir,
+            generated_clips: count,
+        } = br_outcome
+        {
+            output_dir = Some(dir.clone());
+            generated_clips += count;
+        }
+
         // 5. Apply ZERO-DESTRUCTION cache cleanup policy across both batches.
-        match (orphan_outcome, br_outcome) {
+        let (cache_action, seg_disposition, final_err, result) = match (orphan_outcome, br_outcome)
+        {
             (BatchOutcome::PreserveCacheError(e1), BatchOutcome::PreserveCacheError(e2)) => {
                 let combined = format!("{e1}；{e2}");
                 warn!(
@@ -1013,7 +1466,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 job.phase = RoughCutPhase::Failed;
                 job.message = combined.clone();
                 self.persist_and_emit_job(&mut job);
-                Err(AppError::Other(combined))
+                (
+                    "preserved_error",
+                    "preserved_error",
+                    Some(combined.clone()),
+                    Err(AppError::Other(combined)),
+                )
             }
             (BatchOutcome::PreserveCacheError(err), _)
             | (_, BatchOutcome::PreserveCacheError(err)) => {
@@ -1025,7 +1483,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 job.phase = RoughCutPhase::Failed;
                 job.message = err.clone();
                 self.persist_and_emit_job(&mut job);
-                Err(AppError::Other(err))
+                (
+                    "preserved_error",
+                    "preserved_error",
+                    Some(err.clone()),
+                    Err(AppError::Other(err)),
+                )
             }
             (BatchOutcome::NoEvents, BatchOutcome::NoEvents) => {
                 info!(
@@ -1035,30 +1498,99 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 job.phase = RoughCutPhase::Completed;
                 job.message = "本局无高光事件，未生成片段".to_string();
                 self.persist_and_emit_job(&mut job);
-                if self.config.delete_zero_event_cache {
-                    self.try_delete_cache(cache_path);
-                }
-                Ok(())
+                let action = if self.config.delete_zero_event_cache {
+                    if self.try_delete_cache(cache_path) {
+                        "deleted_zero_event"
+                    } else {
+                        "preserved_error"
+                    }
+                } else {
+                    "preserved_config"
+                };
+                (action, action, None, Ok(()))
             }
             _ => {
+                info!(
+                    demo_dir = %dir_name,
+                    generated_clips,
+                    output_dir = ?output_dir,
+                    delete_cache_after_rough_cut = self.config.delete_cache_after_rough_cut,
+                    "Demo rough-cut completed"
+                );
                 job.phase = RoughCutPhase::Completed;
                 job.message = format!("粗剪完成，共生成 {} 段高光素材", job.completed_clips);
                 self.persist_and_emit_job(&mut job);
-                if self.config.delete_cache_after_rough_cut {
-                    self.try_delete_cache(cache_path);
-                }
-                Ok(())
+                let action = if self.config.delete_cache_after_rough_cut {
+                    if self.try_delete_cache(cache_path) {
+                        "deleted_after_cut"
+                    } else {
+                        "preserved_error"
+                    }
+                } else {
+                    "preserved_config"
+                };
+                (action, action, None, Ok(()))
             }
-        }
+        };
+
+        self.update_segment(segment_id, cache_path, |seg| {
+            seg.disposition = seg_disposition.to_string();
+        });
+        self.record_demo_rough_cut(DemoRoughCutRecord {
+            timestamp_ms: self.env.now_utc_ms(),
+            demo_dir_name: dir_name,
+            match_id: parsed.match_id,
+            map_raw: parsed.map_raw,
+            map_name: parsed.map_name,
+            mode: parsed.mode,
+            player_name: parsed.player_name,
+            identity_tier: parsed.identity_tier,
+            summary_kills: parsed.summary_kills,
+            knockout_count,
+            kill_count,
+            knocked_count,
+            death_count,
+            rank: parsed.rank,
+            match_duration_sec: parsed.match_duration_sec,
+            parse_error: final_err,
+            planned_clips,
+            out_of_range_events,
+            orphan_marks: orphan_marks_count,
+            generated_clips,
+            output_dir,
+            cache_action: cache_action.to_string(),
+        });
+
+        result
     }
 
     /// Finalizes a non-BR recording segment (game exit after 15s grace, 45-min rotation,
     /// or manual stop).
-    async fn finalize_manual_segment(&self, cache_path: &Path, rec_start_ms: i64, marks: &[i64]) {
+    async fn finalize_manual_segment(
+        &self,
+        cache_path: &Path,
+        rec_start_ms: i64,
+        marks: &[i64],
+        segment_id: Option<&str>,
+    ) {
         if marks.is_empty() {
-            if self.config.delete_zero_event_cache {
-                self.try_delete_cache(cache_path);
-            }
+            let disposition = if self.config.delete_zero_event_cache {
+                if self.try_delete_cache(cache_path) {
+                    "deleted_zero_event"
+                } else {
+                    "preserved_error"
+                }
+            } else {
+                "preserved_config"
+            };
+            self.update_segment(segment_id, cache_path, |seg| {
+                seg.disposition = disposition.to_string();
+            });
+            info!(
+                cache_path = %cache_path.display(),
+                disposition,
+                "Finalized non-BR segment with zero manual marks"
+            );
             return;
         }
 
@@ -1082,7 +1614,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         self.persist_and_emit_job(&mut job);
 
         let _ = self
-            .run_manual_rough_cut_job(cache_path, rec_start_ms, marks, job)
+            .run_manual_rough_cut_job(cache_path, rec_start_ms, marks, job, segment_id)
             .await;
     }
 
@@ -1092,19 +1624,23 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
         rec_start_ms: i64,
         marks: &[i64],
         mut job: RoughCutJobRecord,
+        segment_id: Option<&str>,
     ) -> Result<(), AppError> {
         job.phase = RoughCutPhase::WaitingFile;
         job.message = "等待 OBS 录屏原片完成写盘...".to_string();
         self.persist_and_emit_job(&mut job);
 
-        let media_info = match self.wait_for_media_ready(cache_path).await {
-            Ok(info) => info,
+        let (media_info, file_size_bytes) = match self.wait_for_media_ready(cache_path).await {
+            Ok(ready) => ready,
             Err(e) => {
                 let msg = format!(
                     "探测手动分段缓存 {} 失败（已保留缓存原片）：{}",
                     cache_path.display(),
                     e
                 );
+                self.update_segment(segment_id, cache_path, |seg| {
+                    seg.disposition = "preserved_error".to_string();
+                });
                 job.phase = RoughCutPhase::Failed;
                 job.message = msg.clone();
                 self.persist_and_emit_job(&mut job);
@@ -1113,6 +1649,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             }
         };
         let video_duration_sec = media_info.duration_sec;
+
+        self.update_segment(segment_id, cache_path, |seg| {
+            seg.file_size_bytes = file_size_bytes;
+            seg.probed_duration_sec = Some(media_info.duration_sec);
+            seg.audio_track_count = Some(media_info.audio_stream_count);
+        });
 
         // Extend planner match_duration_sec to cover any clock-skewed mark so
         // `build_rough_cut_plan` surfaces it via `out_of_range_events` instead of dropping it.
@@ -1161,7 +1703,7 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             match_duration_sec: video_duration_sec,
         };
 
-        match self
+        let (disposition, result) = match self
             .export_clip_batch(cache_path, &plan, meta, media_info, &mut job)
             .await
         {
@@ -1174,27 +1716,44 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 job.phase = RoughCutPhase::Failed;
                 job.message = err.clone();
                 self.persist_and_emit_job(&mut job);
-                Err(AppError::Other(err))
+                ("preserved_error", Err(AppError::Other(err)))
             }
             BatchOutcome::NoEvents => {
                 job.phase = RoughCutPhase::Completed;
                 job.message = "无有效手动标记片段".to_string();
                 self.persist_and_emit_job(&mut job);
-                if self.config.delete_zero_event_cache {
-                    self.try_delete_cache(cache_path);
-                }
-                Ok(())
+                let disp = if self.config.delete_zero_event_cache {
+                    if self.try_delete_cache(cache_path) {
+                        "deleted_zero_event"
+                    } else {
+                        "preserved_error"
+                    }
+                } else {
+                    "preserved_config"
+                };
+                (disp, Ok(()))
             }
-            BatchOutcome::VerifiedCreated => {
+            BatchOutcome::VerifiedCreated { .. } => {
                 job.phase = RoughCutPhase::Completed;
                 job.message = format!("粗剪完成，共生成 {} 段高光素材", job.completed_clips);
                 self.persist_and_emit_job(&mut job);
-                if self.config.delete_cache_after_rough_cut {
-                    self.try_delete_cache(cache_path);
-                }
-                Ok(())
+                let disp = if self.config.delete_cache_after_rough_cut {
+                    if self.try_delete_cache(cache_path) {
+                        "deleted_after_cut"
+                    } else {
+                        "preserved_error"
+                    }
+                } else {
+                    "preserved_config"
+                };
+                (disp, Ok(()))
             }
-        }
+        };
+
+        self.update_segment(segment_id, cache_path, |seg| {
+            seg.disposition = disposition.to_string();
+        });
+        result
     }
 
     /// Cuts every planned clip in `plan`, verifies all output MP4s exist with `len() > 0`,
@@ -1308,11 +1867,12 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
                 clip
             })
             .collect();
+        let generated_clips = clips.len();
 
         let manifest = MatchManifest {
             schema_version: 1,
             match_id: meta.match_id,
-            folder_name,
+            folder_name: folder_name.clone(),
             started_at_ms: meta.started_at_ms,
             map_raw: meta.map_raw,
             map_name: meta.map_name,
@@ -1361,25 +1921,53 @@ impl<O: ObsClient, E: SystemEnv> RecorderCoordinator<O, E> {
             return BatchOutcome::PreserveCacheError(msg);
         }
 
-        BatchOutcome::VerifiedCreated
-    }
-
-    fn try_delete_cache(&self, cache_path: &Path) {
-        if cache_path.exists() {
-            if let Err(e) = fs::remove_file(cache_path) {
-                warn!(
-                    "Failed to remove cache file {}: {}",
-                    cache_path.display(),
-                    e
-                );
-                self.emit(RecorderEvent::Warning(format!(
-                    "清理缓存原片 {} 失败：{}",
-                    cache_path.display(),
-                    e
-                )));
-            }
+        BatchOutcome::VerifiedCreated {
+            output_dir: folder_name,
+            generated_clips,
         }
     }
+
+    fn try_delete_cache(&self, cache_path: &Path) -> bool {
+        if cache_path.exists() {
+            match fs::remove_file(cache_path) {
+                Ok(()) => {
+                    info!("Deleted raw cache file {}", cache_path.display());
+                    true
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to remove cache file {}: {}",
+                        cache_path.display(),
+                        e
+                    );
+                    self.emit(RecorderEvent::Warning(format!(
+                        "清理缓存原片 {} 失败：{}",
+                        cache_path.display(),
+                        e
+                    )));
+                    false
+                }
+            }
+        } else {
+            true
+        }
+    }
+}
+
+fn is_transient_live_or_flush_not_ready(reason: &str) -> bool {
+    reason.contains("bIsLive=true")
+        || reason.contains("does not exist")
+        || reason.contains("failed to read PUBG.replayinfo")
+        || reason.contains("failed to unwrap PUBG.replayinfo")
+        || reason.contains("failed to parse PUBG.replayinfo")
+}
+
+fn demo_dir_name(demo_dir: &Path) -> String {
+    demo_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn snapshot_demo_dirs(demos_dir: Option<&Path>) -> HashSet<PathBuf> {
@@ -1440,7 +2028,6 @@ mod tests {
     use crate::config::CaptureMode;
     use crate::library::list_matches;
     use crate::obs_controller::ObsAudioDevices;
-    use crate::pubg_demo::EventType;
 
     struct MockObsClient {
         now_ms: Arc<AtomicI64>,
@@ -1448,6 +2035,7 @@ mod tests {
         start_calls: AtomicUsize,
         stop_calls: AtomicUsize,
         stop_paths: Mutex<VecDeque<PathBuf>>,
+        stats_queue: Mutex<VecDeque<ObsStats>>,
     }
 
     impl MockObsClient {
@@ -1458,7 +2046,12 @@ mod tests {
                 start_calls: AtomicUsize::new(0),
                 stop_calls: AtomicUsize::new(0),
                 stop_paths: Mutex::new(VecDeque::from(stop_paths)),
+                stats_queue: Mutex::new(VecDeque::new()),
             }
+        }
+
+        fn set_stats_responses(&self, responses: Vec<ObsStats>) {
+            *self.stats_queue.lock().unwrap() = VecDeque::from(responses);
         }
 
         fn start_count(&self) -> usize {
@@ -1516,8 +2109,54 @@ mod tests {
             Ok(())
         }
 
-        async fn apply_capture_mode(&self, _mode: CaptureMode) -> Result<(), AppError> {
+        async fn apply_capture_mode(
+            &self,
+            _mode: CaptureMode,
+            _is_hybrid_laptop: bool,
+        ) -> Result<(), AppError> {
             Ok(())
+        }
+
+        async fn discover_pubg_window(
+            &self,
+            _input_name: &str,
+        ) -> Result<Option<String>, AppError> {
+            Ok(None)
+        }
+
+        async fn sync_pubg_window_target(
+            &self,
+            _window_id: &str,
+            _has_pubg_audio_track: bool,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn discover_primary_monitor_id(&self) -> Result<Option<String>, AppError> {
+            Ok(None)
+        }
+
+        async fn sync_display_capture_monitor(
+            &self,
+            _monitor_id: &str,
+            _is_hybrid_laptop: bool,
+        ) -> Result<(), AppError> {
+            Ok(())
+        }
+
+        async fn get_stats(&self) -> Result<ObsStats, AppError> {
+            if let Some(stats) = self.stats_queue.lock().unwrap().pop_front() {
+                return Ok(stats);
+            }
+            Ok(ObsStats {
+                active_fps: 60.0,
+                avg_frame_render_ms: 1.0,
+                render_skipped_frames: 0,
+                render_total_frames: 0,
+                output_skipped_frames: 0,
+                output_total_frames: 0,
+                cpu_usage: 1.0,
+            })
         }
     }
 
@@ -1560,6 +2199,10 @@ mod tests {
                 behavior: Mutex::new(RoughCutBehavior::AlwaysSucceed),
                 rough_cut_calls: Mutex::new(Vec::new()),
             }
+        }
+
+        fn advance_ms(&self, delta_ms: i64) {
+            self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
         }
 
         fn set_pubg_running(&self, running: bool) {
@@ -3024,5 +3667,303 @@ mod tests {
         // Idempotent when already idle.
         coord.stop_recording_for_exit().await.unwrap();
         assert_eq!(obs.stop_count(), 1);
+    }
+
+    fn write_ready_demo_with_summary_kills_only(
+        demo_dir: &Path,
+        match_id: &str,
+        started_at_ms: i64,
+        length_ms: i64,
+        kills: u32,
+        rank: u32,
+    ) {
+        write_demo_fixture(
+            demo_dir,
+            match_id,
+            started_at_ms,
+            length_ms,
+            false,
+            &[(100_000, "UnrelatedKiller", "UnrelatedVictim")],
+        );
+        let summary_payload = json!({
+            "numPlayers": 100,
+            "numTeams": 25,
+            "ranking": rank,
+            "numKills": kills,
+            "recordUserId": "76561199043431921",
+            "playerStateSummaries": [{
+                "playerName": "PlayerA",
+                "uniqueId": "76561199043431921",
+                "ranking": rank,
+                "numKills": kills
+            }]
+        });
+        let encoded = STANDARD.encode(summary_payload.to_string().as_bytes());
+        let outer = json!({
+            "id": "ReplaySummary1",
+            "group": "ReplaySummary",
+            "time1": length_ms,
+            "time2": length_ms,
+            "data": encoded
+        });
+        write_ue4_json(
+            &demo_dir.join("events").join("ReplaySummary1"),
+            &outer.to_string(),
+        );
+    }
+
+    #[tokio::test]
+    async fn preserves_cache_and_marks_failed_when_summary_has_kills_but_zero_matched_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let cache_mp4 = paths.cache_dir.join("kills_zero_events.mp4");
+        fs::write(&cache_mp4, b"8-kill-match-raw-cache").unwrap();
+
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let obs = Arc::new(MockObsClient::new(clock.clone(), vec![cache_mp4.clone()]));
+        let env = Arc::new(MockSystemEnv::new(clock.clone(), true, 600.0));
+        let queue = make_queue(&paths, 1_000_000);
+        let journal = Arc::new(StdMutex::new(SessionJournal::default()));
+        let cfg = AppConfig {
+            delete_zero_event_cache: true,
+            delete_cache_after_rough_cut: true,
+            ..AppConfig::default()
+        };
+
+        let (tx, mut rx) = broadcast::channel(128);
+        let mut coord = RecorderCoordinator::with_journal(
+            obs,
+            env,
+            cfg,
+            paths.clone(),
+            queue.clone(),
+            journal.clone(),
+            tx,
+        );
+
+        coord.tick().await.unwrap(); // starts recording
+
+        let demo = paths.demos_dir.as_ref().unwrap().join("match_8k_zero_ev");
+        write_ready_demo_with_summary_kills_only(
+            &demo,
+            "match_8k_zero_ev",
+            1_050_000,
+            400_000,
+            8,
+            12,
+        );
+
+        clock.store(1_460_000, Ordering::SeqCst);
+        coord.tick().await.unwrap();
+
+        assert!(
+            cache_mp4.is_file(),
+            "raw cache MP4 MUST NOT be deleted when kills > 0 && events.is_empty()"
+        );
+        assert!(list_matches(&paths.clips_dir).unwrap().is_empty());
+
+        let expected_msg = "检测到本局摘要有 8 个击杀，但未匹配到战斗事件，已保留缓存原片防止误删，请在设置→关于导出诊断包排查";
+        let jobs = queue.lock().unwrap().list();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].phase, RoughCutPhase::Failed);
+        assert_eq!(jobs[0].message, expected_msg);
+
+        let events = drain_events(&mut rx);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, RecorderEvent::Error(m) if m == expected_msg)),
+            "Expected RecorderEvent::Error with exact anti-data-loss message"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, RecorderEvent::MatchProcessed(_))),
+            "Must not emit MatchProcessed when kills > 0 && events.is_empty()"
+        );
+
+        let guard = journal.lock().unwrap();
+        assert_eq!(guard.demo_rough_cuts.len(), 1);
+        assert_eq!(
+            guard.demo_rough_cuts[0].cache_action,
+            "preserved_kills_zero_events"
+        );
+        assert_eq!(guard.demo_rough_cuts[0].summary_kills, Some(8));
+        assert_eq!(guard.recording_segments.len(), 1);
+        assert_eq!(guard.recording_segments[0].disposition, "preserved_error");
+        assert!(crate::diagnostics::detect_diagnostic_anomalies(&guard)
+            .iter()
+            .any(|a| a.code == "DEMO_KILLS_ZERO_EVENTS_GUARD_TRIGGERED"));
+    }
+
+    #[tokio::test]
+    async fn does_not_blacklist_demo_during_4ms_replayinfo_flush_race_while_pubg_running() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let cache_mp4 = paths.cache_dir.join("flush_race_match.mp4");
+        fs::write(&cache_mp4, b"flush-race-raw-cache").unwrap();
+
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let obs = Arc::new(MockObsClient::new(clock.clone(), vec![cache_mp4.clone()]));
+        let env = Arc::new(MockSystemEnv::new(clock.clone(), true, 500.0));
+        let queue = make_queue(&paths, 1_000_000);
+
+        let (tx, mut rx) = broadcast::channel(128);
+        let mut coord = RecorderCoordinator::new(
+            obs,
+            env.clone(),
+            AppConfig::default(),
+            paths.clone(),
+            queue.clone(),
+            tx,
+        );
+
+        coord.tick().await.unwrap(); // starts recording while pubg_running == true
+
+        let demo = paths.demos_dir.as_ref().unwrap().join("match_flush_race");
+        fs::create_dir_all(&demo).unwrap();
+
+        // 8 ticks with missing PUBG.replayinfo ("does not exist")
+        for _ in 0..8 {
+            env.advance_ms(2_000);
+            coord.tick().await.unwrap();
+        }
+        // 5 ticks with truncated JSON ("failed to unwrap PUBG.replayinfo")
+        fs::write(demo.join("PUBG.replayinfo"), b"{").unwrap();
+        for _ in 0..5 {
+            env.advance_ms(2_000);
+            coord.tick().await.unwrap();
+        }
+        // 3 ticks with malformed JSON ("failed to parse PUBG.replayinfo") -> 16 ticks total > MAX_DEMO_READINESS_RETRIES (10)
+        fs::write(demo.join("PUBG.replayinfo"), b"{not-valid-json}").unwrap();
+        for _ in 0..3 {
+            env.advance_ms(2_000);
+            coord.tick().await.unwrap();
+        }
+
+        assert!(
+            !coord.seen_demos.contains(&demo),
+            "Demo MUST NOT be blacklisted during transient PUBG.replayinfo flush race while PUBG is running"
+        );
+        assert!(
+            drain_events(&mut rx)
+                .iter()
+                .all(|e| !matches!(e, RecorderEvent::Warning(_))),
+            "Should not emit skip warning during transient flush race"
+        );
+
+        write_demo_fixture(
+            &demo,
+            "match_flush_race",
+            1_050_000,
+            300_000,
+            false,
+            &[(100_000, "PlayerA", "Enemy1")],
+        );
+        clock.store(1_360_000, Ordering::SeqCst);
+        coord.tick().await.unwrap();
+
+        assert!(coord.seen_demos.contains(&demo));
+        let jobs = queue.lock().unwrap().list();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].phase, RoughCutPhase::Completed);
+        assert_eq!(list_matches(&paths.clips_dir).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn records_start_30s_periodic_and_stop_obs_stats_deltas_into_session_journal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = make_test_paths(tmp.path());
+        let cache_mp4 = paths.cache_dir.join("stats_segment.mp4");
+        fs::write(&cache_mp4, b"obs-stats-segment-bytes").unwrap();
+
+        let clock = Arc::new(AtomicI64::new(1_000_000));
+        let obs = Arc::new(MockObsClient::new(clock.clone(), vec![cache_mp4.clone()]));
+        obs.set_stats_responses(vec![
+            ObsStats {
+                active_fps: 60.0,
+                avg_frame_render_ms: 1.2,
+                render_skipped_frames: 10,
+                render_total_frames: 1000,
+                output_skipped_frames: 2,
+                output_total_frames: 1000,
+                cpu_usage: 2.8,
+            },
+            ObsStats {
+                active_fps: 59.8,
+                avg_frame_render_ms: 1.5,
+                render_skipped_frames: 12,
+                render_total_frames: 1800,
+                output_skipped_frames: 4,
+                output_total_frames: 1800,
+                cpu_usage: 3.4,
+            },
+            ObsStats {
+                active_fps: 58.6,
+                avg_frame_render_ms: 2.0,
+                render_skipped_frames: 25,
+                render_total_frames: 2000,
+                output_skipped_frames: 7,
+                output_total_frames: 2000,
+                cpu_usage: 4.1,
+            },
+        ]);
+
+        let env = Arc::new(MockSystemEnv::new(clock.clone(), true, 40.0));
+        let queue = make_queue(&paths, 1_000_000);
+        let journal = Arc::new(StdMutex::new(SessionJournal::default()));
+
+        let (tx, _rx) = broadcast::channel(128);
+        let mut coord = RecorderCoordinator::with_journal(
+            obs,
+            env.clone(),
+            AppConfig::default(),
+            paths.clone(),
+            queue,
+            journal.clone(),
+            tx,
+        );
+        coord.set_active_encoder(ObsEncoder::JimNvenc);
+
+        // Tick 1: starts recording and records "start" baseline ObsStats.
+        coord.tick().await.unwrap();
+
+        // Advance +30s: triggers "periodic" ObsStats sample.
+        env.advance_ms(STATS_SAMPLE_INTERVAL_MS);
+        coord.tick().await.unwrap();
+
+        // Advance +10s (< 30s): should NOT trigger another periodic sample.
+        env.advance_ms(10_000);
+        coord.tick().await.unwrap();
+
+        // Stop recording: records "stop" ObsStats and computes per-segment lag delta.
+        coord.toggle_manual_recording().await.unwrap();
+
+        let guard = journal.lock().unwrap();
+        assert_eq!(guard.obs_stats_samples.len(), 3);
+        assert_eq!(guard.obs_stats_samples[0].phase, "start");
+        assert_eq!(guard.obs_stats_samples[1].phase, "periodic");
+        assert_eq!(guard.obs_stats_samples[2].phase, "stop");
+
+        assert_eq!(guard.recording_segments.len(), 1);
+        let seg = &guard.recording_segments[0];
+        assert_eq!(seg.trigger_source, "auto_pubg");
+        assert_eq!(seg.stop_reason, "manual_stop");
+        assert_eq!(seg.encoder, ObsEncoder::JimNvenc);
+        assert!((seg.wall_duration_sec - 40.0).abs() < 1e-6);
+        assert_eq!(
+            (seg.render_skipped_delta, seg.render_total_delta),
+            (15, 1000)
+        );
+        assert!((seg.render_lag_pct - 1.5).abs() < 1e-6);
+        assert_eq!(
+            (seg.output_skipped_delta, seg.output_total_delta),
+            (5, 1000)
+        );
+        assert!((seg.encode_lag_pct - 0.5).abs() < 1e-6);
+        assert_eq!(seg.disposition, "deleted_zero_event");
+        assert!(crate::diagnostics::detect_diagnostic_anomalies(&guard)
+            .iter()
+            .any(|a| a.code == "HIGH_RENDER_OR_ENCODE_LAG"));
     }
 }

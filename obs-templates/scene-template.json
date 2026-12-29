@@ -18,15 +18,45 @@
       "versioned_id": "game_capture",
       "settings": {
         "capture_mode": "window",
-        "window": "PUBG#3A BATTLEGROUNDS:UnrealWindow:TslGame.exe",
-        "priority": 2,
+        "window": "PUBG#3A BATTLEGROUNDS :UnrealWindow:TslGame.exe",
+        "priority": 0,
         "capture_cursor": true,
         "anti_cheat_hook": true,
         "allow_transparency": false,
         "force_scaling": false,
-        "limit_framerate": false,
+        "limit_framerate": true,
         "sli_compatibility": false,
         "hook_rate": 2
+      },
+      "mixers": 0,
+      "sync": 0,
+      "flags": 0,
+      "volume": 1.0,
+      "balance": 0.5,
+      "enabled": true,
+      "muted": false,
+      "push-to-mute": false,
+      "push-to-mute-delay": 0,
+      "push-to-talk": false,
+      "push-to-talk-delay": 0,
+      "hotkeys": {},
+      "deinterlace_mode": 0,
+      "deinterlace_field_order": 0,
+      "monitoring_type": 0,
+      "private_settings": {}
+    },
+    {
+      "name": "PUBG Window Capture",
+      "uuid": "7b2e1b30-4f10-4c9a-9a11-000000000006",
+      "id": "window_capture",
+      "versioned_id": "window_capture",
+      "settings": {
+        "window": "PUBG#3A BATTLEGROUNDS :UnrealWindow:TslGame.exe",
+        "method": 2,
+        "priority": 0,
+        "cursor": true,
+        "client_area": true,
+        "force_sdr": false
       },
       "mixers": 0,
       "sync": 0,
@@ -52,7 +82,7 @@
       "versioned_id": "monitor_capture",
       "settings": {
         "method": 0,
-        "monitor": 0,
+        "monitor_id": "\\\\.\\DISPLAY1",
         "capture_cursor": true
       },
       "mixers": 0,
@@ -130,7 +160,7 @@
       "id": "scene",
       "versioned_id": "scene",
       "settings": {
-        "id_counter": 4,
+        "id_counter": 5,
         "custom_size": false,
         "items": [
           {
@@ -240,6 +270,33 @@
             "crop_right": 0,
             "crop_bottom": 0,
             "id": 4
+          },
+          {
+            "name": "PUBG Window Capture",
+            "source_uuid": "7b2e1b30-4f10-4c9a-9a11-000000000006",
+            "visible": false,
+            "locked": false,
+            "rot": 0.0,
+            "pos": {
+              "x": 0.0,
+              "y": 0.0
+            },
+            "scale": {
+              "x": 1.0,
+              "y": 1.0
+            },
+            "align": 5,
+            "bounds_type": 2,
+            "bounds_align": 0,
+            "bounds": {
+              "x": 1920.0,
+              "y": 1080.0
+            },
+            "crop_left": 0,
+            "crop_top": 0,
+            "crop_right": 0,
+            "crop_bottom": 0,
+            "id": 5
           }
         ]
       },
