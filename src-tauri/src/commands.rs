@@ -2,12 +2,17 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use pubgautorec_core::config::{self, AppConfig, ExportAudioMode, LoadedConfig, ResolvedPaths};
+use pubgautorec_core::diagnostics::{
+    self, DiagnosticExportParams, DiagnosticExportResult, DiagnosticSummaryPreview,
+    EditExportUploadRecord, ObsLifecycleEvent, SessionJournal, TracingRingBuffer,
+};
 use pubgautorec_core::ffmpeg::{self, ExportProgress, ExportSegment};
+use pubgautorec_core::gpu_probe::{self, GpuDiagnostics};
 use pubgautorec_core::library::{
     self, ExportMetaRecord, ExportedVideoInfo, MatchManifest, MontageDraft, StorageStats,
 };
@@ -49,6 +54,7 @@ pub const EVENT_CLOSE_CONFIRM_NEEDED: &str = "close-confirm-needed";
 pub const EVENT_UPDATE_AVAILABLE: &str = "update-available";
 pub const EVENT_UPDATE_PROGRESS: &str = "update-progress";
 pub const EVENT_PUBG_REPLAY_ALERT: &str = "pubg-replay-alert";
+pub const EVENT_GPU_DIAGNOSTICS_UPDATED: &str = "gpu-diagnostics-updated";
 
 const PLUGIN_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const PLUGIN_AUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
@@ -59,7 +65,7 @@ const EXIT_STOP_RECORD_WAIT: Duration = Duration::from_secs(5);
 const EXIT_OBS_TERMINATE_WAIT: Duration = Duration::from_secs(5);
 const RECORDER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapState {
     pub app_display_version: String,
     pub app_semver: String,
@@ -74,6 +80,10 @@ pub struct BootstrapState {
     pub rough_cut_jobs: Vec<RoughCutJobRecord>,
     pub pubg_replay_check: PubgReplayCheckResult,
     pub available_update: Option<UpdateCheckResult>,
+    #[serde(default)]
+    pub gpu_diagnostics: Option<GpuDiagnostics>,
+    #[serde(default)]
+    pub diagnostic_summary: Option<DiagnosticSummaryPreview>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -246,6 +256,45 @@ pub fn should_manage_obs_lifecycle(
         && connected_collection == Some(OBS_SCENE_COLLECTION_NAME)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingWgcAction {
+    RestartManagedObs,
+    WarnExternalObs,
+}
+
+/// Decides how to handle a missing `PUBG Window Capture` source when switching to
+/// `CaptureMode::WindowWgc`: restarts ONLY managed portable OBS, and emits an actionable warning
+/// without touching external bring-your-own OBS.
+pub fn decide_missing_wgc_source_action(
+    managed_obs_pid: Option<u32>,
+    connected_collection: Option<&str>,
+) -> MissingWgcAction {
+    if should_manage_obs_lifecycle(managed_obs_pid, connected_collection) {
+        MissingWgcAction::RestartManagedObs
+    } else {
+        MissingWgcAction::WarnExternalObs
+    }
+}
+
+/// Validates an explicit user request to modify Windows `UserGpuPreferences` for portable OBS.
+/// Refuses requests when not managing portable OBS or when `mode` is not `"high_performance"` / `"remove"`.
+pub fn validate_gpu_preference_request(
+    mode: &str,
+    is_managed_portable_obs: bool,
+) -> Result<(), String> {
+    if !is_managed_portable_obs {
+        return Err(
+            "仅支持对本程序托管的便携版 OBS 设置显卡偏好，无法修改外部 OBS 配置".to_string(),
+        );
+    }
+    match mode {
+        "high_performance" | "remove" => Ok(()),
+        other => Err(format!(
+            "不支持的显卡偏好模式 '{other}'，仅支持 'high_performance' 或 'remove'"
+        )),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseConfirmNeededPayload {
     pub active_count: usize,
@@ -287,6 +336,7 @@ pub enum RecorderCmd {
         job_id: String,
         reply: oneshot::Sender<Result<bool, String>>,
     },
+    RestartManagedObs,
     StopRecordingForExit(oneshot::Sender<()>),
 }
 
@@ -494,6 +544,7 @@ pub struct AppState {
     pub obs_state: Mutex<ObsConnectionState>,
     pub pubg_running: Arc<AtomicBool>,
     pub managed_obs_pid: Arc<AtomicU32>,
+    pub managed_obs_launched_at_ms: Arc<AtomicI64>,
     pub connected_obs_collection: Arc<Mutex<Option<String>>>,
     pub rough_cut_queue: Arc<Mutex<RoughCutQueueStore>>,
     pub pubg_replay_check: Mutex<PubgReplayCheckResult>,
@@ -510,9 +561,14 @@ pub struct AppState {
     pub force_exiting: Arc<AtomicBool>,
     pub exit_in_progress: Arc<AtomicBool>,
     pub registered_hotkey: Mutex<Option<String>>,
+    pub tracing_ring: Arc<TracingRingBuffer>,
+    pub logs_dir: PathBuf,
+    pub session_journal: Arc<Mutex<SessionJournal>>,
+    pub gpu_diagnostics: Arc<Mutex<GpuDiagnostics>>,
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         app_root: PathBuf,
         loaded: LoadedConfig,
@@ -520,6 +576,9 @@ impl AppState {
         initial_pubg_running: bool,
         initial_replay_check: PubgReplayCheckResult,
         rough_cut_queue: Arc<Mutex<RoughCutQueueStore>>,
+        tracing_ring: Arc<TracingRingBuffer>,
+        logs_dir: PathBuf,
+        session_journal: Arc<Mutex<SessionJournal>>,
     ) -> Self {
         let secrets = Arc::new(SecretDirManager::new(
             std::env::temp_dir(),
@@ -537,6 +596,7 @@ impl AppState {
             obs_state: Mutex::new(ObsConnectionState::Disconnected),
             pubg_running: Arc::new(AtomicBool::new(initial_pubg_running)),
             managed_obs_pid: Arc::new(AtomicU32::new(0)),
+            managed_obs_launched_at_ms: Arc::new(AtomicI64::new(0)),
             connected_obs_collection: Arc::new(Mutex::new(None)),
             rough_cut_queue,
             pubg_replay_check: Mutex::new(initial_replay_check),
@@ -553,6 +613,10 @@ impl AppState {
             force_exiting: Arc::new(AtomicBool::new(false)),
             exit_in_progress: Arc::new(AtomicBool::new(false)),
             registered_hotkey: Mutex::new(None),
+            tracing_ring,
+            logs_dir,
+            session_journal,
+            gpu_diagnostics: Arc::new(Mutex::new(GpuDiagnostics::default())),
         }
     }
 
@@ -594,6 +658,43 @@ impl AppState {
             .lock()
             .map(|guard| guard.list())
             .unwrap_or_default()
+    }
+
+    pub fn snapshot_gpu_diagnostics(&self) -> GpuDiagnostics {
+        self.gpu_diagnostics
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn snapshot_diagnostic_summary(&self) -> DiagnosticSummaryPreview {
+        let obs_logs_available = diagnostics::has_portable_obs_logs(&self.app_root);
+        self.session_journal
+            .lock()
+            .map(|journal| journal.preview(obs_logs_available))
+            .unwrap_or_default()
+    }
+
+    pub fn record_edit_export_upload(
+        &self,
+        category: &str,
+        action: &str,
+        target: impl Into<String>,
+        details: impl Into<String>,
+        success: bool,
+        note: Option<String>,
+    ) {
+        if let Ok(mut journal) = self.session_journal.lock() {
+            journal.record_edit_export_upload(EditExportUploadRecord {
+                timestamp_ms: current_utc_ms(),
+                category: category.to_string(),
+                action: action.to_string(),
+                target: target.into(),
+                details: details.into(),
+                success,
+                note,
+            });
+        }
     }
 
     pub fn active_workloads_snapshot(&self) -> ActiveWorkloadsSnapshot {
@@ -1175,6 +1276,8 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
     let rough_cut_jobs = state.snapshot_rough_cut_jobs();
     let pubg_replay_check = state.snapshot_pubg_replay_check();
     let available_update = state.snapshot_available_update();
+    let gpu_diagnostics = Some(state.snapshot_gpu_diagnostics());
+    let diagnostic_summary = Some(state.snapshot_diagnostic_summary());
 
     let matches = library::list_matches(&loaded.paths.clips_dir).map_err(|e| e.to_string())?;
     let montage_draft =
@@ -1199,6 +1302,8 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
         rough_cut_jobs,
         pubg_replay_check,
         available_update,
+        gpu_diagnostics,
+        diagnostic_summary,
     })
 }
 
@@ -1266,6 +1371,16 @@ pub async fn save_app_config(
         *guard = updated.clone();
     }
 
+    if let Ok(mut journal) = state.session_journal.lock() {
+        journal.environment.resolved_cache_dir = paths.cache_dir.to_string_lossy().into_owned();
+        journal.environment.resolved_clips_dir = paths.clips_dir.to_string_lossy().into_owned();
+        journal.environment.resolved_export_dir = paths.export_dir.to_string_lossy().into_owned();
+        journal.environment.resolved_demos_dir = paths
+            .demos_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+
     if let Err(err) = state
         .recorder_tx
         .send(RecorderCmd::UpdateConfig {
@@ -1325,7 +1440,7 @@ pub fn update_clip(
     favorite: Option<bool>,
 ) -> Result<MatchManifest, String> {
     let clips_dir = state.snapshot_loaded()?.paths.clips_dir;
-    library::update_clip_state(
+    let res = library::update_clip_state(
         &clips_dir,
         &match_folder,
         &clip_id,
@@ -1334,7 +1449,23 @@ pub fn update_clip(
         selected,
         favorite,
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string());
+    let details = format!(
+        "trim={trim_start_sec:?}..{trim_end_sec:?}, selected={selected:?}, favorite={favorite:?}"
+    );
+    match &res {
+        Ok(_) => info!("Updated clip {match_folder}/{clip_id} ({details})"),
+        Err(err) => warn!("Failed to update clip {match_folder}/{clip_id}: {err}"),
+    }
+    state.record_edit_export_upload(
+        "edit",
+        "update_clip",
+        format!("{match_folder}/{clip_id}"),
+        details,
+        res.is_ok(),
+        res.as_ref().err().cloned(),
+    );
+    res
 }
 
 #[tauri::command]
@@ -1345,8 +1476,22 @@ pub fn apply_retain_window(
     post_sec: f64,
 ) -> Result<MatchManifest, String> {
     let clips_dir = state.snapshot_loaded()?.paths.clips_dir;
-    library::apply_match_retain_window(&clips_dir, &match_folder, pre_sec, post_sec)
-        .map_err(|e| e.to_string())
+    let res = library::apply_match_retain_window(&clips_dir, &match_folder, pre_sec, post_sec)
+        .map_err(|e| e.to_string());
+    let details = format!("pre_sec={pre_sec:.2}, post_sec={post_sec:.2}");
+    match &res {
+        Ok(_) => info!("Applied retain window to {match_folder} ({details})"),
+        Err(err) => warn!("Failed to apply retain window to {match_folder}: {err}"),
+    }
+    state.record_edit_export_upload(
+        "edit",
+        "apply_retain_window",
+        match_folder,
+        details,
+        res.is_ok(),
+        res.as_ref().err().cloned(),
+    );
+    res
 }
 
 #[tauri::command]
@@ -1356,13 +1501,45 @@ pub fn delete_clip(
     clip_id: String,
 ) -> Result<Option<MatchManifest>, String> {
     let clips_dir = state.snapshot_loaded()?.paths.clips_dir;
-    library::delete_clip(&clips_dir, &match_folder, &clip_id).map_err(|e| e.to_string())
+    let res = library::delete_clip(&clips_dir, &match_folder, &clip_id).map_err(|e| e.to_string());
+    match &res {
+        Ok(remaining) => info!(
+            "Deleted clip {match_folder}/{clip_id} (match_remaining={})",
+            remaining.is_some()
+        ),
+        Err(err) => warn!("Failed to delete clip {match_folder}/{clip_id}: {err}"),
+    }
+    state.record_edit_export_upload(
+        "edit",
+        "delete_clip",
+        format!("{match_folder}/{clip_id}"),
+        format!(
+            "match_remaining={}",
+            res.as_ref().map(Option::is_some).unwrap_or(false)
+        ),
+        res.is_ok(),
+        res.as_ref().err().cloned(),
+    );
+    res
 }
 
 #[tauri::command]
 pub fn delete_match(state: State<'_, AppState>, match_folder: String) -> Result<(), String> {
     let clips_dir = state.snapshot_loaded()?.paths.clips_dir;
-    library::delete_match(&clips_dir, &match_folder).map_err(|e| e.to_string())
+    let res = library::delete_match(&clips_dir, &match_folder).map_err(|e| e.to_string());
+    match &res {
+        Ok(()) => info!("Deleted match folder {match_folder}"),
+        Err(err) => warn!("Failed to delete match folder {match_folder}: {err}"),
+    }
+    state.record_edit_export_upload(
+        "edit",
+        "delete_match",
+        match_folder,
+        "delete_match".to_string(),
+        res.is_ok(),
+        res.as_ref().err().cloned(),
+    );
+    res
 }
 
 #[tauri::command]
@@ -1374,7 +1551,21 @@ pub fn get_montage_draft(state: State<'_, AppState>) -> Result<MontageDraft, Str
 #[tauri::command]
 pub fn save_montage_draft(state: State<'_, AppState>, draft: MontageDraft) -> Result<(), String> {
     let clips_dir = state.snapshot_loaded()?.paths.clips_dir;
-    library::save_montage_draft(&clips_dir, &draft).map_err(|e| e.to_string())
+    let item_count = draft.items.len();
+    let res = library::save_montage_draft(&clips_dir, &draft).map_err(|e| e.to_string());
+    match &res {
+        Ok(()) => info!("Saved montage draft (items={item_count})"),
+        Err(err) => warn!("Failed to save montage draft (items={item_count}): {err}"),
+    }
+    state.record_edit_export_upload(
+        "edit",
+        "save_montage_draft",
+        "montage_draft",
+        format!("items={item_count}"),
+        res.is_ok(),
+        res.as_ref().err().cloned(),
+    );
+    res
 }
 
 fn lookup_manifest_audio_tracks(
@@ -1474,6 +1665,11 @@ pub async fn start_export(
     let output_path =
         library::next_unique_export_path(&loaded.paths.export_dir, &req.label, export_created_ms);
     let output_path_str = output_path.to_string_lossy().into_owned();
+    let output_file_name = output_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
     let mut export_meta = derive_export_meta(
         &loaded.paths.clips_dir,
         &req,
@@ -1485,6 +1681,7 @@ pub async fn start_export(
     let cancel_token =
         try_register_export_job(&state.export_jobs, &state.force_exiting, job_id.clone())?;
     let export_jobs = Arc::clone(&state.export_jobs);
+    let session_journal = Arc::clone(&state.session_journal);
     let app_for_task = app.clone();
     let job_id_for_task = job_id.clone();
     let export_dir_for_task = loaded.paths.export_dir.clone();
@@ -1492,8 +1689,32 @@ pub async fn start_export(
     let output_str_for_task = output_path_str.clone();
     let watermark = loaded.config.watermark.clone();
     let resolved_watermark_image = loaded.paths.watermark_image.clone();
+    let export_label = req.label.clone();
+    let segment_count = segments.len();
+    let total_sec: f64 = segments
+        .iter()
+        .map(|s| (s.trim_end_sec - s.trim_start_sec).max(0.0))
+        .sum();
+    let watermark_enabled = watermark.enabled;
+
+    info!(
+        "Starting export job_id={} label='{}' file='{}' segments={} total_sec={:.1} audio_mode={:?} watermark={}",
+        job_id, export_label, output_file_name, segment_count, total_sec, audio_mode, watermark_enabled
+    );
+    state.record_edit_export_upload(
+        "export",
+        "start",
+        output_file_name.clone(),
+        format!(
+            "label={}, segments={}, total_sec={:.1}, audio_mode={:?}, watermark={}",
+            export_label, segment_count, total_sec, audio_mode, watermark_enabled
+        ),
+        true,
+        None,
+    );
 
     tauri::async_runtime::spawn(async move {
+        let started_instant = std::time::Instant::now();
         let app_progress = app_for_task.clone();
         let job_id_progress = job_id_for_task.clone();
 
@@ -1518,18 +1739,51 @@ pub async fn start_export(
         .await;
 
         export_jobs.remove(&job_id_for_task);
+        let elapsed_ms = started_instant.elapsed().as_millis();
 
         let finished = match result {
             Ok(fallback_warnings) => {
+                let warnings_note = if fallback_warnings.is_empty() {
+                    None
+                } else {
+                    Some(fallback_warnings.join(" | "))
+                };
                 for warning in fallback_warnings {
                     let _ = app_for_task.emit(EVENT_APP_WARNING, &warning);
                 }
+                let output_bytes = fs::metadata(&output_path_for_task)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 export_meta.created_at_ms = current_utc_ms();
                 if let Err(err) = library::record_export_meta(&export_dir_for_task, export_meta) {
                     warn!(
                         "Failed to record export metadata for '{}': {err}",
                         output_str_for_task
                     );
+                }
+                info!(
+                    "Export finished job_id={} file='{}' size_bytes={} elapsed_ms={}",
+                    job_id_for_task, output_file_name, output_bytes, elapsed_ms
+                );
+                if let Ok(mut journal) = session_journal.lock() {
+                    journal.record_edit_export_upload(EditExportUploadRecord {
+                        timestamp_ms: current_utc_ms(),
+                        category: "export".to_string(),
+                        action: "export_finish".to_string(),
+                        target: output_file_name.clone(),
+                        details: format!(
+                            "label={}, segments={}, total_sec={:.1}, audio_mode={:?}, watermark={}, output_bytes={}, elapsed_ms={}",
+                            export_label,
+                            segment_count,
+                            total_sec,
+                            audio_mode,
+                            watermark_enabled,
+                            output_bytes,
+                            elapsed_ms
+                        ),
+                        success: true,
+                        note: warnings_note,
+                    });
                 }
                 ExportFinishedPayload {
                     job_id: job_id_for_task,
@@ -1539,25 +1793,85 @@ pub async fn start_export(
                     error: None,
                 }
             }
-            Err(AppError::Cancelled) => ExportFinishedPayload {
-                job_id: job_id_for_task,
-                output_path: None,
-                success: false,
-                cancelled: true,
-                error: None,
-            },
+            Err(AppError::Cancelled) => {
+                info!(
+                    "Export cancelled job_id={} file='{}' elapsed_ms={}",
+                    job_id_for_task, output_file_name, elapsed_ms
+                );
+                if let Ok(mut journal) = session_journal.lock() {
+                    journal.record_edit_export_upload(EditExportUploadRecord {
+                        timestamp_ms: current_utc_ms(),
+                        category: "export".to_string(),
+                        action: "export_cancelled".to_string(),
+                        target: output_file_name.clone(),
+                        details: format!(
+                            "label={}, segments={}, total_sec={:.1}, audio_mode={:?}, watermark={}, elapsed_ms={}",
+                            export_label,
+                            segment_count,
+                            total_sec,
+                            audio_mode,
+                            watermark_enabled,
+                            elapsed_ms
+                        ),
+                        success: false,
+                        note: Some("cancelled".to_string()),
+                    });
+                }
+                ExportFinishedPayload {
+                    job_id: job_id_for_task,
+                    output_path: None,
+                    success: false,
+                    cancelled: true,
+                    error: None,
+                }
+            }
             Err(err) => {
                 let cancelled = cancel_token.is_cancelled();
+                let err_str = err.to_string();
+                if cancelled {
+                    info!(
+                        "Export cancelled job_id={} file='{}' elapsed_ms={}",
+                        job_id_for_task, output_file_name, elapsed_ms
+                    );
+                } else {
+                    warn!(
+                        "Export failed job_id={} file='{}' elapsed_ms={}: {}",
+                        job_id_for_task, output_file_name, elapsed_ms, err_str
+                    );
+                }
+                if let Ok(mut journal) = session_journal.lock() {
+                    journal.record_edit_export_upload(EditExportUploadRecord {
+                        timestamp_ms: current_utc_ms(),
+                        category: "export".to_string(),
+                        action: if cancelled {
+                            "export_cancelled".to_string()
+                        } else {
+                            "export_error".to_string()
+                        },
+                        target: output_file_name.clone(),
+                        details: format!(
+                            "label={}, segments={}, total_sec={:.1}, audio_mode={:?}, watermark={}, elapsed_ms={}",
+                            export_label,
+                            segment_count,
+                            total_sec,
+                            audio_mode,
+                            watermark_enabled,
+                            elapsed_ms
+                        ),
+                        success: false,
+                        note: if cancelled {
+                            Some("cancelled".to_string())
+                        } else {
+                            Some(err_str.clone())
+                        },
+                    });
+                }
                 ExportFinishedPayload {
                     job_id: job_id_for_task,
                     output_path: None,
                     success: false,
                     cancelled,
-                    error: if cancelled {
-                        None
-                    } else {
-                        Some(err.to_string())
-                    },
+                    error: if cancelled { None } else { Some(err_str) },
                 }
             }
         };
@@ -1973,12 +2287,34 @@ pub async fn start_upload(
         try_insert_upload_job(&state.upload_jobs, &state.force_exiting, job_id.clone())?;
     let plugin_host = Arc::clone(&state.plugin_host);
     let upload_jobs = Arc::clone(&state.upload_jobs);
+    let session_journal = Arc::clone(&state.session_journal);
     let app_for_task = app.clone();
     let job_id_for_task = job_id.clone();
     let plugin_id_for_task = canonical_plugin_id.clone();
+    let upload_file_name = canonical_file
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_string();
     let ephemeral = loaded.config.plugins.ephemeral_auth_on_exit;
 
+    info!(
+        "Starting upload job_id={} plugin_id={} file='{}' size_bytes={}",
+        job_id, canonical_plugin_id, upload_file_name, file_size
+    );
+    state.record_edit_export_upload(
+        "upload",
+        "start",
+        format!("{canonical_plugin_id}:{upload_file_name}"),
+        format!(
+            "plugin_id={canonical_plugin_id}, file_name={upload_file_name}, size_bytes={file_size}"
+        ),
+        true,
+        None,
+    );
+
     tauri::async_runtime::spawn(async move {
+        let started_instant = std::time::Instant::now();
         let job_guard = UploadJobGuard {
             registry: upload_jobs,
             job_id: job_id_for_task.clone(),
@@ -2038,6 +2374,45 @@ pub async fn start_upload(
             cancel_token.is_cancelled(),
             captured_error,
         );
+        let result_code = if finished.success {
+            "ok"
+        } else if finished.cancelled {
+            "cancelled"
+        } else {
+            finished.error_code.as_deref().unwrap_or("unknown")
+        };
+        let elapsed_ms = started_instant.elapsed().as_millis();
+        if finished.success || finished.cancelled {
+            info!(
+                "Upload completed plugin_id={} file='{}' result_code={} elapsed_ms={}",
+                finished.plugin_id, upload_file_name, result_code, elapsed_ms
+            );
+        } else {
+            warn!(
+                "Upload failed plugin_id={} file='{}' result_code={} elapsed_ms={}",
+                finished.plugin_id, upload_file_name, result_code, elapsed_ms
+            );
+        }
+        if let Ok(mut journal) = session_journal.lock() {
+            journal.record_edit_export_upload(EditExportUploadRecord {
+                timestamp_ms: current_utc_ms(),
+                category: "upload".to_string(),
+                action: if finished.success {
+                    "upload_finish".to_string()
+                } else if finished.cancelled {
+                    "upload_cancelled".to_string()
+                } else {
+                    "upload_error".to_string()
+                },
+                target: format!("{}:{}", finished.plugin_id, upload_file_name),
+                details: format!(
+                    "plugin_id={}, file_name={}, size_bytes={}, result_code={}, elapsed_ms={}",
+                    finished.plugin_id, upload_file_name, file_size, result_code, elapsed_ms
+                ),
+                success: finished.success,
+                note: Some(result_code.to_string()),
+            });
+        }
         let _ = app_for_task.emit(EVENT_UPLOAD_FINISHED, &finished);
     });
 
@@ -2502,6 +2877,9 @@ pub async fn check_pubg_replay_setting(
     if let Ok(mut guard) = state.pubg_replay_check.lock() {
         *guard = result.clone();
     }
+    if let Ok(mut journal) = state.session_journal.lock() {
+        journal.environment.pubg_replay_check = Some(result.clone());
+    }
 
     Ok(result)
 }
@@ -2734,6 +3112,240 @@ pub async fn confirm_exit_cancel_uploads(
     confirm_app_exit(app, state, Some("exit".to_string())).await
 }
 
+/// Resolves the portable `obs64.exe` binary path under `obs_root`, checking both the standard
+/// `<obs_root>/bin/64bit/obs64.exe` layout and the nested fallback used by `ensure_obs_running`.
+pub fn resolve_portable_obs_exe(obs_root: &Path) -> PathBuf {
+    let direct = obs_root.join("bin").join("64bit").join("obs64.exe");
+    if direct.is_file() {
+        return direct;
+    }
+    let nested = obs_root
+        .join("obs-portable")
+        .join("bin")
+        .join("64bit")
+        .join("obs64.exe");
+    if nested.is_file() {
+        return nested;
+    }
+    direct
+}
+
+#[tauri::command]
+pub async fn get_gpu_diagnostics(state: State<'_, AppState>) -> Result<GpuDiagnostics, String> {
+    let obs_root = state.app_root.join("obs-portable");
+    let obs_exe = resolve_portable_obs_exe(&obs_root);
+    let pid = state.managed_obs_pid.load(Ordering::SeqCst);
+    let collection = state
+        .connected_obs_collection
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let is_managed_portable =
+        should_manage_obs_lifecycle((pid != 0).then_some(pid), collection.as_deref())
+            && obs_exe.is_file();
+    let launched_ms = state.managed_obs_launched_at_ms.load(Ordering::SeqCst);
+    let launched_filter = (launched_ms > 0).then_some(launched_ms);
+
+    let (pref_opt, log_info_opt) = tokio::task::spawn_blocking(move || {
+        let pref = obs_exe
+            .is_file()
+            .then(|| gpu_probe::read_obs_gpu_preference(&obs_exe));
+        let log_info = (is_managed_portable && obs_root.is_dir())
+            .then(|| gpu_probe::parse_latest_obs_log_gpu_info(&obs_root, launched_filter));
+        (pref, log_info)
+    })
+    .await
+    .unwrap_or((None, None));
+
+    let updated = {
+        let mut guard = state
+            .gpu_diagnostics
+            .lock()
+            .map_err(|_| "显卡诊断状态锁异常".to_string())?;
+        if !guard.restart_pending || is_managed_portable {
+            guard.is_managed_portable_obs = is_managed_portable;
+        }
+        if let Some(pref) = pref_opt {
+            guard.obs_gpu_preference = pref;
+        }
+        if let Some(log_info) = log_info_opt {
+            if log_info.d3d11_adapter.is_some() {
+                guard.obs_actual_d3d11_adapter = log_info.d3d11_adapter;
+            }
+            if log_info.nvenc_cuda_fallback {
+                guard.nvenc_cuda_fallback = true;
+            }
+        }
+        gpu_probe::evaluate_obs_gpu_mismatch(&mut guard);
+        guard.clone()
+    };
+
+    if let Ok(mut journal) = state.session_journal.lock() {
+        journal.environment.gpu_diagnostics = Some(updated.clone());
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn set_obs_gpu_preference(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+) -> Result<GpuDiagnostics, String> {
+    let obs_root = state.app_root.join("obs-portable");
+    let obs_exe = resolve_portable_obs_exe(&obs_root);
+    let pid = state.managed_obs_pid.load(Ordering::SeqCst);
+    let collection = state
+        .connected_obs_collection
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let is_managed_portable =
+        should_manage_obs_lifecycle((pid != 0).then_some(pid), collection.as_deref())
+            && obs_exe.is_file();
+
+    validate_gpu_preference_request(&mode, is_managed_portable)?;
+
+    let mode_for_write = mode.clone();
+    let obs_exe_for_write = obs_exe.clone();
+    let new_pref = tokio::task::spawn_blocking(move || {
+        gpu_probe::write_obs_gpu_preference(&obs_exe_for_write, &mode_for_write)
+    })
+    .await
+    .map_err(|err| format!("写入显卡偏好任务失败: {err}"))?
+    .map_err(|err| err.to_string())?;
+
+    let updated = {
+        let mut guard = state
+            .gpu_diagnostics
+            .lock()
+            .map_err(|_| "显卡诊断状态锁异常".to_string())?;
+        guard.obs_gpu_preference = new_pref;
+        guard.is_managed_portable_obs = true;
+        guard.restart_pending = true;
+        gpu_probe::evaluate_obs_gpu_mismatch(&mut guard);
+        guard.clone()
+    };
+
+    if let Ok(mut journal) = state.session_journal.lock() {
+        journal.environment.gpu_diagnostics = Some(updated.clone());
+        journal.record_obs_event(ObsLifecycleEvent {
+            timestamp_ms: current_utc_ms(),
+            kind: "gpu_preference_updated".to_string(),
+            detail: format!("mode={mode}, preference={new_pref:?}"),
+        });
+    }
+
+    info!(
+        "Updated portable OBS GPU preference (mode={mode}, pref={new_pref:?}); requesting symmetrical managed OBS restart"
+    );
+
+    let _ = app.emit(EVENT_GPU_DIAGNOSTICS_UPDATED, &updated);
+
+    if let Err(err) = state.recorder_tx.send(RecorderCmd::RestartManagedObs).await {
+        warn!("Failed to request managed OBS restart after GPU preference update: {err}");
+    }
+
+    Ok(updated)
+}
+
+#[tauri::command]
+pub fn get_diagnostic_summary(
+    state: State<'_, AppState>,
+) -> Result<DiagnosticSummaryPreview, String> {
+    Ok(state.snapshot_diagnostic_summary())
+}
+
+#[tauri::command]
+pub async fn export_diagnostic_zip(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    target_path: Option<String>,
+    include_obs_logs: bool,
+    reveal_after_export: bool,
+) -> Result<DiagnosticExportResult, String> {
+    let loaded = state.snapshot_loaded()?;
+    let resolved_target = match target_path {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.contains('\0') {
+                return Err("诊断包目标路径包含非法空字符".to_string());
+            } else {
+                Some(PathBuf::from(trimmed))
+            }
+        }
+        None => None,
+    };
+
+    let journal_snapshot = state
+        .session_journal
+        .lock()
+        .map(|g| g.clone())
+        .map_err(|_| "诊断会话台账锁异常".to_string())?;
+    let app_root = state.app_root.clone();
+    let cache_dir = loaded.paths.cache_dir.clone();
+    let logs_dir = state.logs_dir.clone();
+    let config_snapshot = loaded.config.clone();
+    let ring_buffer = Arc::clone(&state.tracing_ring);
+
+    let result = tokio::task::spawn_blocking(move || {
+        diagnostics::export_diagnostic_zip_archive(DiagnosticExportParams {
+            app_root: &app_root,
+            cache_dir: &cache_dir,
+            logs_dir: &logs_dir,
+            target_path: resolved_target.as_deref(),
+            include_obs_logs,
+            config: &config_snapshot,
+            journal: &journal_snapshot,
+            ring_buffer: &ring_buffer,
+        })
+    })
+    .await
+    .map_err(|err| format!("导出诊断包任务失败: {err}"))?
+    .map_err(|err| err.to_string())?;
+
+    let zip_name = Path::new(&result.zip_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("diagnostic.zip")
+        .to_string();
+    info!(
+        "Exported diagnostic ZIP '{}' ({} bytes, {} files, {} anomalies)",
+        zip_name,
+        result.size_bytes,
+        result.included_files.len(),
+        result.anomaly_count
+    );
+    state.record_edit_export_upload(
+        "diagnostic",
+        "export_zip",
+        zip_name,
+        format!(
+            "size_bytes={}, files={}, anomalies={}, include_obs_logs={}",
+            result.size_bytes,
+            result.included_files.len(),
+            result.anomaly_count,
+            include_obs_logs
+        ),
+        true,
+        None,
+    );
+
+    if reveal_after_export {
+        if let Err(err) = app.opener().reveal_item_in_dir(Path::new(&result.zip_path)) {
+            warn!(
+                "Failed to reveal exported diagnostic ZIP '{}' in file explorer: {err}",
+                result.zip_path
+            );
+        }
+    }
+
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2819,11 +3431,13 @@ mod tests {
                 message: "已开启".to_string(),
             },
             available_update: None,
+            gpu_diagnostics: None,
+            diagnostic_summary: None,
         };
 
         let bs_val = serde_json::to_value(&bootstrap).unwrap();
-        assert_eq!(bs_val["app_display_version"], "alpha0.3");
-        assert_eq!(bs_val["app_semver"], "0.3.0-alpha.3");
+        assert_eq!(bs_val["app_display_version"], "alpha0.4");
+        assert_eq!(bs_val["app_semver"], "0.4.0-alpha.4");
         assert_eq!(bs_val["config"]["plugins"]["ephemeral_auth_on_exit"], false);
         assert!(bs_val["config"]["plugins"]["last_plugin_id"].is_null());
         assert_eq!(
@@ -3933,5 +4547,131 @@ time.sleep(30)
         assert!(err.contains("退出"));
         assert!(!export_jobs.contains("exp-2"));
         assert_eq!(export_jobs.active_count(), 1);
+    }
+
+    #[test]
+    fn bootstrap_state_serializes_alpha04_gpu_and_diagnostic_fields() {
+        let root = std::env::temp_dir().join("pubgautorec-alpha04-test");
+        let gpu = gpu_probe::GpuDiagnostics {
+            is_hybrid_laptop: true,
+            selected_encoder: obs_controller::ObsEncoder::JimNvenc,
+            selected_encoder_id: "jim_nvenc".to_string(),
+            ..Default::default()
+        };
+        let diag_preview = diagnostics::DiagnosticSummaryPreview {
+            segment_count: 2,
+            total_recorded_sec: 125.0,
+            rough_cut_matches: 1,
+            rough_cut_clips: 6,
+            export_count: 1,
+            anomaly_count: 0,
+            anomalies: vec![],
+            obs_logs_available: true,
+        };
+        let bootstrap = BootstrapState {
+            app_display_version: APP_DISPLAY_VERSION.to_string(),
+            app_semver: APP_SEMVER.to_string(),
+            config: AppConfig::default(),
+            paths: ResolvedPaths {
+                app_root: root.clone(),
+                cache_dir: root.join("cache"),
+                clips_dir: root.join("clips"),
+                export_dir: root.join("exports"),
+                plugins_dir: root.join("plugins"),
+                demos_dir: None,
+                watermark_image: None,
+            },
+            warnings: vec![],
+            matches: vec![],
+            montage_draft: MontageDraft::default(),
+            storage_stats: StorageStats {
+                cache_bytes: 0,
+                clips_bytes: 0,
+                exports_bytes: 0,
+            },
+            obs_state: ObsConnectionState::Idle,
+            pubg_running: false,
+            rough_cut_jobs: vec![],
+            pubg_replay_check: PubgReplayCheckResult {
+                status: PubgReplayCheckStatus::Enabled,
+                ini_path: String::new(),
+                was_readonly_restored: false,
+                message: String::new(),
+            },
+            available_update: None,
+            gpu_diagnostics: Some(gpu),
+            diagnostic_summary: Some(diag_preview),
+        };
+        let bs_val = serde_json::to_value(&bootstrap).unwrap();
+        assert_eq!(
+            (&bs_val["app_display_version"], &bs_val["app_semver"]),
+            (
+                &serde_json::json!("alpha0.4"),
+                &serde_json::json!("0.4.0-alpha.4")
+            )
+        );
+        assert_eq!(
+            (
+                &bs_val["gpu_diagnostics"]["is_hybrid_laptop"],
+                &bs_val["gpu_diagnostics"]["selected_encoder_id"],
+                &bs_val["diagnostic_summary"]["segment_count"],
+            ),
+            (
+                &serde_json::json!(true),
+                &serde_json::json!("jim_nvenc"),
+                &serde_json::json!(2),
+            )
+        );
+    }
+
+    #[test]
+    fn set_obs_gpu_preference_helper_rejects_external_obs_and_accepts_high_performance_or_remove() {
+        assert!(validate_gpu_preference_request("high_performance", false).is_err());
+        assert!(validate_gpu_preference_request("remove", false).is_err());
+        assert!(validate_gpu_preference_request("invalid", true).is_err());
+        assert!(validate_gpu_preference_request("high_performance", true).is_ok());
+        assert!(validate_gpu_preference_request("remove", true).is_ok());
+    }
+
+    #[test]
+    fn missing_wgc_source_decision_restarts_only_managed_obs_and_warns_external_obs() {
+        assert_eq!(
+            decide_missing_wgc_source_action(Some(1234), Some(OBS_SCENE_COLLECTION_NAME)),
+            MissingWgcAction::RestartManagedObs
+        );
+        assert_eq!(
+            decide_missing_wgc_source_action(None, Some(OBS_SCENE_COLLECTION_NAME)),
+            MissingWgcAction::WarnExternalObs
+        );
+        assert_eq!(
+            decide_missing_wgc_source_action(Some(0), Some(OBS_SCENE_COLLECTION_NAME)),
+            MissingWgcAction::WarnExternalObs
+        );
+        assert_eq!(
+            decide_missing_wgc_source_action(Some(1234), Some("ExternalStreamScenes")),
+            MissingWgcAction::WarnExternalObs
+        );
+    }
+
+    #[test]
+    fn export_diagnostic_zip_allows_user_selected_path_outside_app_root() {
+        let app_dir = TempDirGuard::new("pubg_diag_app");
+        let desktop_dir = TempDirGuard::new("pubg_diag_desktop");
+        let custom_zip = desktop_dir
+            .path()
+            .join("PUBGAutoRec-diag-20261229-120000.zip");
+        let res = diagnostics::export_diagnostic_zip_archive(DiagnosticExportParams {
+            app_root: app_dir.path(),
+            cache_dir: &app_dir.path().join("cache"),
+            logs_dir: &app_dir.path().join("logs"),
+            target_path: Some(&custom_zip),
+            include_obs_logs: false,
+            config: &AppConfig::default(),
+            journal: &SessionJournal::default(),
+            ring_buffer: &TracingRingBuffer::new(),
+        })
+        .unwrap();
+        assert_eq!(PathBuf::from(&res.zip_path), custom_zip);
+        assert!(custom_zip.is_file());
     }
 }

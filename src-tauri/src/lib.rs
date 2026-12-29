@@ -5,16 +5,21 @@ use std::ffi::OsStr;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pubgautorec_core::config::{self, AppConfig, CaptureMode, LoadedConfig, ResolvedPaths};
+use pubgautorec_core::diagnostics::{
+    FaultTolerantLogWriter, ObsLifecycleEvent, RollingCrashLogFile, SessionJournal,
+    TracingRingBuffer,
+};
 use pubgautorec_core::ffmpeg;
+use pubgautorec_core::gpu_probe::{self, GpuDiagnostics};
 use pubgautorec_core::obs_controller::{
-    self, DisplaySize, ObsAudioDevices, ObsClient, ObsConnectionState, ObsWsClient,
-    OBS_DESKTOP_AUDIO_NAME, OBS_MIC_INPUT_NAME, OBS_SCENE_COLLECTION_NAME,
+    self, DisplaySize, ObsAudioDevices, ObsClient, ObsConnectionState, ObsEncoder, ObsStats,
+    ObsWsClient, MISSING_WINDOW_CAPTURE_ERR_PREFIX, OBS_DESKTOP_AUDIO_NAME, OBS_GAME_CAPTURE_NAME,
+    OBS_MIC_INPUT_NAME, OBS_SCENE_COLLECTION_NAME,
 };
 use pubgautorec_core::plugins::SecretDirManager;
 use pubgautorec_core::pubg_settings;
@@ -27,12 +32,14 @@ use pubgautorec_core::{AppError, APP_DISPLAY_VERSION, APP_SEMVER};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{broadcast, mpsc};
 use tokio::time::MissedTickBehavior;
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::commands::{
-    decide_window_close_action, publish_pubg_status, should_manage_obs_lifecycle, AppState,
-    ManualMarkPayload, RecorderCmd, WindowCloseAction, EVENT_APP_WARNING, EVENT_MANUAL_MARK,
+    decide_missing_wgc_source_action, decide_window_close_action, publish_pubg_status,
+    should_manage_obs_lifecycle, AppState, ManualMarkPayload, MissingWgcAction, RecorderCmd,
+    WindowCloseAction, EVENT_APP_WARNING, EVENT_GPU_DIAGNOSTICS_UPDATED, EVENT_MANUAL_MARK,
     EVENT_MATCH_PROCESSED, EVENT_OBS_STATUS, EVENT_PUBG_REPLAY_ALERT, EVENT_ROUGH_CUT_STATUS,
     EVENT_UPDATE_AVAILABLE,
 };
@@ -47,9 +54,48 @@ const OBS_RESTART_TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
 const CLEANUP_OLD_MAX_ATTEMPTS: usize = 10;
 const CLEANUP_OLD_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-fn init_tracing() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+const SOFTWARE_X264_FALLBACK_WARNING: &str =
+    "未检测到可用硬件编码器，当前使用 CPU 软编，高分辨率下可能影响帧率";
+const EXTERNAL_OBS_MISSING_WGC_WARNING: &str =
+    "当前连接的外部 OBS 场景缺少「PUBG Window Capture (WGC)」源，请重启 OBS 或重新导入 PUBGAutoRec 场景后再切换至 WGC 模式";
+const MANAGED_OBS_MISSING_WGC_FALLBACK_WARNING: &str =
+    "便携版 OBS 重启后场景仍缺少「PUBG Window Capture (WGC)」源，请检查便携 OBS 安装完整性或切换其他捕获模式";
+const DEFERRED_GPU_PREF_RESTART_WARNING: &str =
+    "显卡偏好已更新，将在本局录屏结束后自动重启便携 OBS 生效";
+
+struct FaultTolerantMakeWriter {
+    ring: Arc<TracingRingBuffer>,
+    crash_file: Arc<RollingCrashLogFile>,
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for FaultTolerantMakeWriter {
+    type Writer = FaultTolerantLogWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        FaultTolerantLogWriter::new(
+            Arc::clone(&self.ring),
+            Arc::clone(&self.crash_file),
+            Some(Box::new(std::io::stdout())),
+        )
+    }
+}
+
+fn init_tracing(app_root: &Path) -> (Arc<TracingRingBuffer>, PathBuf) {
+    let logs_dir = app_root.join("logs");
+    let ring = Arc::new(TracingRingBuffer::new());
+    let crash_file = Arc::new(RollingCrashLogFile::init_at(&logs_dir));
+    let make_writer = FaultTolerantMakeWriter {
+        ring: Arc::clone(&ring),
+        crash_file,
+    };
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,pubgautorec_core=debug,pubgautorec_lib=debug"));
+    let _ = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_env_filter(filter)
+        .with_writer(make_writer)
+        .try_init();
+    (ring, logs_dir)
 }
 
 /// Parses `--cleanup-old <path>` (or `--cleanup-old=<path>`) from process command-line arguments.
@@ -133,32 +179,18 @@ fn detect_primary_display_size(app: &AppHandle) -> DisplaySize {
     }
 }
 
-fn detect_available_ffmpeg_encoders(ffmpeg_bin: &Path) -> Vec<String> {
-    let mut cmd = Command::new(ffmpeg_bin);
-    cmd.args(["-hide_banner", "-encoders"]);
-
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+fn record_obs_lifecycle_event(
+    session_journal: &Arc<Mutex<SessionJournal>>,
+    kind: &str,
+    detail: impl Into<String>,
+) {
+    if let Ok(mut journal) = session_journal.lock() {
+        journal.record_obs_event(ObsLifecycleEvent {
+            timestamp_ms: commands::current_utc_ms(),
+            kind: kind.to_string(),
+            detail: detail.into(),
+        });
     }
-
-    let Ok(output) = cmd.output() else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut found = Vec::new();
-    for candidate in ["h264_nvenc", "h264_amf", "h264_qsv", "libx264"] {
-        if stdout.contains(candidate) {
-            found.push(candidate.to_string());
-        }
-    }
-    found
 }
 
 fn publish_obs_state(app: &AppHandle, next_state: ObsConnectionState) {
@@ -193,6 +225,9 @@ fn forward_recorder_event(app: &AppHandle, event: RecorderEvent) {
                 if let Ok(mut guard) = state.pubg_replay_check.lock() {
                     *guard = result.clone();
                 }
+                if let Ok(mut journal) = state.session_journal.lock() {
+                    journal.environment.pubg_replay_check = Some(result.clone());
+                }
             }
             let _ = app.emit(EVENT_PUBG_REPLAY_ALERT, &result);
         }
@@ -214,15 +249,21 @@ fn sync_portable_obs_if_present(
     obs_root: &Path,
     display_size: DisplaySize,
     config: &AppConfig,
-    encoder: obs_controller::ObsEncoder,
+    encoder: ObsEncoder,
     cache_dir: &Path,
+    is_hybrid_laptop: bool,
 ) {
     if !obs_root.exists() {
         return;
     }
-    if let Err(err) =
-        obs_controller::sync_obs_portable_config(obs_root, display_size, config, encoder, cache_dir)
-    {
+    if let Err(err) = obs_controller::sync_obs_portable_config(
+        obs_root,
+        display_size,
+        config,
+        encoder,
+        cache_dir,
+        is_hybrid_laptop,
+    ) {
         warn!(
             "Failed to sync portable OBS config at '{}': {err}",
             obs_root.display()
@@ -324,7 +365,66 @@ impl ObsClient for DisconnectedObsClient {
     fn apply_capture_mode<'life0, 'async_trait>(
         &'life0 self,
         _mode: CaptureMode,
+        _is_hybrid_laptop: bool,
     ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(AppError::Obs("OBS 未连接".to_string())) })
+    }
+
+    fn discover_pubg_window<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _input_name: &'life1 str,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, AppError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(AppError::Obs("OBS 未连接".to_string())) })
+    }
+
+    fn sync_pubg_window_target<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _window_id: &'life1 str,
+        _has_pubg_audio_track: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(AppError::Obs("OBS 未连接".to_string())) })
+    }
+
+    fn discover_primary_monitor_id<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<String>, AppError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(AppError::Obs("OBS 未连接".to_string())) })
+    }
+
+    fn sync_display_capture_monitor<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        _monitor_id: &'life1 str,
+        _is_hybrid_laptop: bool,
+    ) -> Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'async_trait>>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async { Err(AppError::Obs("OBS 未连接".to_string())) })
+    }
+
+    fn get_stats<'life0, 'async_trait>(
+        &'life0 self,
+    ) -> Pin<Box<dyn Future<Output = Result<ObsStats, AppError>> + Send + 'async_trait>>
     where
         'life0: 'async_trait,
         Self: 'async_trait,
@@ -378,10 +478,96 @@ fn should_launch_obs(
     }
 }
 
+fn cancel_window_discovery(slot: &mut Option<(CancellationToken, tokio::task::JoinHandle<()>)>) {
+    if let Some((token, handle)) = slot.take() {
+        token.cancel();
+        handle.abort();
+    }
+}
+
+fn spawn_pubg_window_discovery_retry(
+    ws_client: Arc<ObsWsClient>,
+    session_journal: Arc<Mutex<SessionJournal>>,
+    has_pubg_audio_track: bool,
+) -> (CancellationToken, tokio::task::JoinHandle<()>) {
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let handle = tokio::spawn(async move {
+        // Cumulative offsets from trigger: 3s, 8s (+5s), 15s (+7s).
+        const RELATIVE_DELAYS: [Duration; 3] = [
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+            Duration::from_secs(7),
+        ];
+
+        for (idx, delay) in RELATIVE_DELAYS.into_iter().enumerate() {
+            tokio::select! {
+                _ = cancel_child.cancelled() => {
+                    debug!("Cancelled debounced PUBG window discovery retry task");
+                    return;
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if cancel_child.is_cancelled() {
+                return;
+            }
+
+            match ws_client.discover_pubg_window(OBS_GAME_CAPTURE_NAME).await {
+                Ok(Some(window_id)) => {
+                    info!(
+                        "Dynamic PUBG window discovery hit on attempt {}: {}",
+                        idx + 1,
+                        window_id
+                    );
+                    if let Err(err) = ws_client
+                        .sync_pubg_window_target(&window_id, has_pubg_audio_track)
+                        .await
+                    {
+                        warn!("Failed to sync discovered PUBG window target: {err}");
+                        record_obs_lifecycle_event(
+                            &session_journal,
+                            "discover_pubg_window_sync_error",
+                            format!("attempt={} window={} err={err}", idx + 1, window_id),
+                        );
+                    } else {
+                        record_obs_lifecycle_event(
+                            &session_journal,
+                            "discover_pubg_window",
+                            format!("attempt={} matched={}", idx + 1, window_id),
+                        );
+                    }
+                    return;
+                }
+                Ok(None) => {
+                    debug!(
+                        "Dynamic PUBG window discovery attempt {} did not find UnrealWindow yet",
+                        idx + 1
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        "Dynamic PUBG window discovery attempt {} failed: {err}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+
+        record_obs_lifecycle_event(
+            &session_journal,
+            "discover_pubg_window",
+            "exhausted_retries_3s_8s_15s",
+        );
+    });
+    (cancel, handle)
+}
+
 async fn maybe_launch_portable_obs(
     obs_root: &Path,
     ws_port: u16,
     managed_obs_pid: &AtomicU32,
+    managed_obs_launched_at_ms: &AtomicI64,
+    session_journal: &Arc<Mutex<SessionJournal>>,
     last_launch_at: &mut Option<tokio::time::Instant>,
 ) -> bool {
     let port_reachable = is_obs_ws_port_reachable(ws_port).await;
@@ -395,11 +581,21 @@ async fn maybe_launch_portable_obs(
         return false;
     }
 
+    // Capture launch timestamp immediately before spawning obs64.exe so post-launch
+    // Optimus/D3D11 log inspection strictly filters out stale pre-launch OBS logs.
+    let pre_launch_ms = commands::current_utc_ms();
+
     match obs_controller::ensure_obs_running(obs_root) {
         Ok(Some(pid)) => {
+            managed_obs_launched_at_ms.store(pre_launch_ms, Ordering::SeqCst);
             managed_obs_pid.store(pid, Ordering::SeqCst);
             *last_launch_at = Some(tokio::time::Instant::now());
             info!("Launched managed portable OBS (pid={pid}); waiting for WebSocket server");
+            record_obs_lifecycle_event(
+                session_journal,
+                "launched_managed_obs",
+                format!("pid={pid}, ws_port={ws_port}"),
+            );
             true
         }
         Ok(None) => {
@@ -408,6 +604,11 @@ async fn maybe_launch_portable_obs(
         }
         Err(err) => {
             warn!("Failed to launch portable OBS: {err}");
+            record_obs_lifecycle_event(
+                session_journal,
+                "launch_managed_obs_error",
+                format!("ws_port={ws_port}, err={err}"),
+            );
             false
         }
     }
@@ -420,12 +621,15 @@ async fn scan_pubg_running(env: &Arc<RealSystemEnv>) -> bool {
         .unwrap_or(false)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_offline_rough_cut_retry(
     app: &AppHandle,
     env: &Arc<RealSystemEnv>,
     config: &AppConfig,
     paths: &ResolvedPaths,
     rough_cut_queue: &Arc<Mutex<RoughCutQueueStore>>,
+    session_journal: &Arc<Mutex<SessionJournal>>,
+    obs_encoder: ObsEncoder,
     job_id: &str,
 ) -> Result<(), String> {
     let (event_tx, mut event_rx) = broadcast::channel::<RecorderEvent>(128);
@@ -443,14 +647,16 @@ async fn run_offline_rough_cut_retry(
     });
 
     let result = {
-        let mut temp_coord = RecorderCoordinator::new(
+        let mut temp_coord = RecorderCoordinator::with_journal(
             Arc::new(DisconnectedObsClient),
             Arc::clone(env),
             config.clone(),
             paths.clone(),
             Arc::clone(rough_cut_queue),
+            Arc::clone(session_journal),
             event_tx,
         );
+        temp_coord.set_active_encoder(obs_encoder);
         temp_coord
             .retry_rough_cut_job(job_id)
             .await
@@ -487,15 +693,20 @@ async fn wait_before_obs_reconnect(
     app: &AppHandle,
     obs_root: &Path,
     display_size: DisplaySize,
-    obs_encoder: obs_controller::ObsEncoder,
+    obs_encoder: ObsEncoder,
+    is_hybrid_laptop: bool,
     env: &Arc<RealSystemEnv>,
     rough_cut_queue: &Arc<Mutex<RoughCutQueueStore>>,
+    session_journal: &Arc<Mutex<SessionJournal>>,
     managed_obs_pid: &Arc<AtomicU32>,
+    managed_obs_launched_at_ms: &Arc<AtomicI64>,
+    connected_obs_collection: &Arc<Mutex<Option<String>>>,
     cmd_rx: &mut mpsc::Receiver<RecorderCmd>,
     current_config: &mut AppConfig,
     current_paths: &mut ResolvedPaths,
     logged_disconnect_once: &mut bool,
     pending_toggle_after_connect: &mut bool,
+    pending_obs_restart: &mut bool,
     last_obs_launch_at: &mut Option<tokio::time::Instant>,
     warning_deduper: &mut ObsWarningDeduper,
 ) -> ReconnectWaitOutcome {
@@ -540,6 +751,7 @@ async fn wait_before_obs_reconnect(
                                 current_config,
                                 obs_encoder,
                                 &current_paths.cache_dir,
+                                is_hybrid_laptop,
                             );
                         }
                         return ReconnectWaitOutcome::RetryNow;
@@ -555,12 +767,15 @@ async fn wait_before_obs_reconnect(
                                 current_config,
                                 obs_encoder,
                                 &current_paths.cache_dir,
+                                is_hybrid_laptop,
                             );
                         }
                         if maybe_launch_portable_obs(
                             obs_root,
                             current_config.obs_ws_port,
                             managed_obs_pid,
+                            managed_obs_launched_at_ms,
+                            session_journal,
                             last_obs_launch_at,
                         )
                         .await
@@ -569,6 +784,114 @@ async fn wait_before_obs_reconnect(
                         }
                         *pending_toggle_after_connect = true;
                         return ReconnectWaitOutcome::RetryNow;
+                    }
+                    Some(RecorderCmd::RestartManagedObs) => {
+                        let rough_cut_busy = rough_cut_queue
+                            .lock()
+                            .map(|q| q.has_active())
+                            .unwrap_or(false);
+                        if rough_cut_busy {
+                            *pending_obs_restart = true;
+                            record_obs_lifecycle_event(
+                                session_journal,
+                                "restart_deferred",
+                                "reconnect_wait_rough_cut_active",
+                            );
+                            let _ = app.emit(EVENT_APP_WARNING, DEFERRED_GPU_PREF_RESTART_WARNING);
+                            continue;
+                        }
+
+                        let pid = managed_obs_pid.load(Ordering::SeqCst);
+                        let collection = connected_obs_collection
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone());
+                        if should_manage_obs_lifecycle(
+                            (pid != 0).then_some(pid),
+                            collection.as_deref(),
+                        ) {
+                            let exited = tokio::task::spawn_blocking(move || {
+                                obs_controller::terminate_managed_obs(
+                                    pid,
+                                    OBS_RESTART_TERMINATE_TIMEOUT,
+                                )
+                            })
+                            .await
+                            .unwrap_or(false);
+
+                            if exited {
+                                managed_obs_pid.store(0, Ordering::SeqCst);
+                                managed_obs_launched_at_ms.store(0, Ordering::SeqCst);
+                                if let Ok(mut guard) = connected_obs_collection.lock() {
+                                    *guard = None;
+                                }
+                                *last_obs_launch_at = None;
+                                *logged_disconnect_once = false;
+                                sync_portable_obs_if_present(
+                                    obs_root,
+                                    display_size,
+                                    current_config,
+                                    obs_encoder,
+                                    &current_paths.cache_dir,
+                                    is_hybrid_laptop,
+                                );
+                                if maybe_launch_portable_obs(
+                                    obs_root,
+                                    current_config.obs_ws_port,
+                                    managed_obs_pid,
+                                    managed_obs_launched_at_ms,
+                                    session_journal,
+                                    last_obs_launch_at,
+                                )
+                                .await
+                                {
+                                    tokio::time::sleep(OBS_LAUNCH_SETTLE_DELAY).await;
+                                }
+                                return ReconnectWaitOutcome::RetryNow;
+                            }
+
+                            warn!(
+                                "Managed portable OBS (pid={pid}) did not exit during reconnect-wait restart"
+                            );
+                            let _ = app.emit(
+                                EVENT_APP_WARNING,
+                                "便携版 OBS 未在预期时间内关闭，已跳过配置覆写与重启；请稍后手动重启软件生效",
+                            );
+                        } else if pid == 0
+                            && !is_obs_ws_port_reachable(current_config.obs_ws_port).await
+                        {
+                            *last_obs_launch_at = None;
+                            *logged_disconnect_once = false;
+                            sync_portable_obs_if_present(
+                                obs_root,
+                                display_size,
+                                current_config,
+                                obs_encoder,
+                                &current_paths.cache_dir,
+                                is_hybrid_laptop,
+                            );
+                            if maybe_launch_portable_obs(
+                                obs_root,
+                                current_config.obs_ws_port,
+                                managed_obs_pid,
+                                managed_obs_launched_at_ms,
+                                session_journal,
+                                last_obs_launch_at,
+                            )
+                            .await
+                            {
+                                tokio::time::sleep(OBS_LAUNCH_SETTLE_DELAY).await;
+                            }
+                            return ReconnectWaitOutcome::RetryNow;
+                        } else if pid != 0 {
+                            *pending_obs_restart = true;
+                            *logged_disconnect_once = false;
+                            return ReconnectWaitOutcome::RetryNow;
+                        } else {
+                            warn!(
+                                "Ignoring RestartManagedObs during reconnect wait: external OBS detected"
+                            );
+                        }
                     }
                     Some(RecorderCmd::TriggerManualMark) => {
                         let _ = app.emit(
@@ -593,6 +916,8 @@ async fn wait_before_obs_reconnect(
                             current_config,
                             current_paths,
                             rough_cut_queue,
+                            session_journal,
+                            obs_encoder,
                             &job_id,
                         )
                         .await;
@@ -611,14 +936,25 @@ async fn wait_before_obs_reconnect(
     }
 }
 
+/// Applies non-structural OBS WebSocket settings hot.
+/// Returns `true` if switching to `WindowWgc` on managed portable OBS discovered a missing
+/// `PUBG Window Capture` source and requires a managed OBS restart.
+#[allow(clippy::too_many_arguments)]
 async fn apply_hot_obs_ws_settings(
+    app: &AppHandle,
     ws_client: &ObsWsClient,
     prev_config: &AppConfig,
     prev_paths: &ResolvedPaths,
     next_config: &AppConfig,
     next_paths: &ResolvedPaths,
     is_managed_collection: bool,
-) {
+    is_hybrid_laptop: bool,
+    managed_obs_pid: &AtomicU32,
+    current_collection: Option<&str>,
+    session_journal: &Arc<Mutex<SessionJournal>>,
+) -> bool {
+    let mut needs_managed_restart_for_missing_wgc = false;
+
     if next_paths.cache_dir != prev_paths.cache_dir {
         if let Err(err) = ws_client.set_record_directory(&next_paths.cache_dir).await {
             warn!("Failed to update OBS record directory: {err}");
@@ -647,11 +983,90 @@ async fn apply_hot_obs_ws_settings(
             }
         }
         if next_config.capture_mode != prev_config.capture_mode {
-            if let Err(err) = ws_client.apply_capture_mode(next_config.capture_mode).await {
-                warn!("Failed to apply OBS capture mode: {err}");
+            match ws_client
+                .apply_capture_mode(next_config.capture_mode, is_hybrid_laptop)
+                .await
+            {
+                Ok(()) => {
+                    record_obs_lifecycle_event(
+                        session_journal,
+                        "capture_mode_hot_switched",
+                        format!(
+                            "mode={:?}, is_hybrid_laptop={}",
+                            next_config.capture_mode, is_hybrid_laptop
+                        ),
+                    );
+                    if matches!(
+                        next_config.capture_mode,
+                        CaptureMode::Game | CaptureMode::WindowWgc
+                    ) && next_config.capture_pubg_audio_track
+                    {
+                        match ws_client.discover_pubg_window(OBS_GAME_CAPTURE_NAME).await {
+                            Ok(Some(window_id)) => {
+                                if let Err(err) =
+                                    ws_client.sync_pubg_window_target(&window_id, true).await
+                                {
+                                    warn!(
+                                        "Failed to sync Track 4 PUBG audio window after hot capture-mode switch: {err}"
+                                    );
+                                } else {
+                                    record_obs_lifecycle_event(
+                                        session_journal,
+                                        "sync_pubg_window_target",
+                                        format!("hot_switch window={window_id}"),
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                debug!(
+                                    "Skipping live PUBG window discovery after hot capture-mode switch: {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if err_msg.contains(MISSING_WINDOW_CAPTURE_ERR_PREFIX) {
+                        let pid = managed_obs_pid.load(Ordering::SeqCst);
+                        match decide_missing_wgc_source_action(
+                            (pid != 0).then_some(pid),
+                            current_collection,
+                        ) {
+                            MissingWgcAction::RestartManagedObs => {
+                                warn!(
+                                    "Managed portable OBS missing WGC source during hot switch; scheduling restart"
+                                );
+                                record_obs_lifecycle_event(
+                                    session_journal,
+                                    "missing_wgc_source_managed",
+                                    "hot_switch_restart_requested",
+                                );
+                                needs_managed_restart_for_missing_wgc = true;
+                            }
+                            MissingWgcAction::WarnExternalObs => {
+                                warn!(
+                                    "External OBS missing WGC source during hot switch; warning user without restart"
+                                );
+                                record_obs_lifecycle_event(
+                                    session_journal,
+                                    "missing_wgc_source_external",
+                                    "hot_switch_warned",
+                                );
+                                let _ =
+                                    app.emit(EVENT_APP_WARNING, EXTERNAL_OBS_MISSING_WGC_WARNING);
+                            }
+                        }
+                    } else {
+                        warn!("Failed to apply OBS capture mode: {err}");
+                    }
+                }
             }
         }
     }
+
+    needs_managed_restart_for_missing_wgc
 }
 
 async fn sync_obs_audio_devices_on_connect(
@@ -660,6 +1075,7 @@ async fn sync_obs_audio_devices_on_connect(
     ws_client: &ObsWsClient,
     current_config: &mut AppConfig,
     is_managed_collection: bool,
+    session_journal: &Arc<Mutex<SessionJournal>>,
 ) {
     let devices = match ws_client.list_audio_devices().await {
         Ok(devs) => devs,
@@ -680,6 +1096,11 @@ async fn sync_obs_audio_devices_on_connect(
 
     if desktop_fell_back {
         current_config.desktop_audio_device_id = resolved_desktop.clone();
+        record_obs_lifecycle_event(
+            session_journal,
+            "audio_device_fallback",
+            "desktop_audio_fallback_to_default",
+        );
         let _ = app.emit(
             EVENT_APP_WARNING,
             "上次保存的电脑音频设备已不存在，已自动回退为系统默认设备",
@@ -687,6 +1108,11 @@ async fn sync_obs_audio_devices_on_connect(
     }
     if mic_fell_back {
         current_config.mic_audio_device_id = resolved_mic.clone();
+        record_obs_lifecycle_event(
+            session_journal,
+            "audio_device_fallback",
+            "mic_audio_fallback_to_default",
+        );
         let _ = app.emit(
             EVENT_APP_WARNING,
             "上次保存的麦克风设备已不存在，已自动回退为系统默认设备",
@@ -735,7 +1161,10 @@ async fn run_recorder_background_loop(
     initial_config: AppConfig,
     initial_paths: ResolvedPaths,
     rough_cut_queue: Arc<Mutex<RoughCutQueueStore>>,
+    session_journal: Arc<Mutex<SessionJournal>>,
+    gpu_diagnostics: Arc<Mutex<GpuDiagnostics>>,
     managed_obs_pid: Arc<AtomicU32>,
+    managed_obs_launched_at_ms: Arc<AtomicI64>,
     connected_obs_collection: Arc<Mutex<Option<String>>>,
     mut cmd_rx: mpsc::Receiver<RecorderCmd>,
 ) {
@@ -746,18 +1175,38 @@ async fn run_recorder_background_loop(
     ));
     let obs_root = app_root.join("obs-portable");
 
-    let available_encoders = tokio::task::spawn_blocking({
-        let bin = ffmpeg_bin.clone();
-        move || detect_available_ffmpeg_encoders(&bin)
+    let initial_gpu_diag = tokio::task::spawn_blocking({
+        let obs_root_clone = obs_root.clone();
+        move || {
+            let opt_root = obs_root_clone.exists().then_some(obs_root_clone.as_path());
+            gpu_probe::probe_system_gpu_and_encoders(opt_root)
+        }
     })
     .await
     .unwrap_or_default();
-    let obs_encoder = obs_controller::select_obs_encoder(&available_encoders);
+
+    let obs_encoder = initial_gpu_diag.selected_encoder;
+    let is_hybrid_laptop = initial_gpu_diag.is_hybrid_laptop;
+
+    if let Ok(mut guard) = gpu_diagnostics.lock() {
+        *guard = initial_gpu_diag.clone();
+    }
+    if let Ok(mut journal) = session_journal.lock() {
+        journal.environment.gpu_diagnostics = Some(initial_gpu_diag.clone());
+    }
+    let _ = app.emit(EVENT_GPU_DIAGNOSTICS_UPDATED, &initial_gpu_diag);
+
+    if obs_encoder == ObsEncoder::ObsX264 {
+        let _ = app.emit(EVENT_APP_WARNING, SOFTWARE_X264_FALLBACK_WARNING);
+    }
+
     info!(
-        "Recorder task initialized (display={}x{}, obs_encoder={}, ffmpeg={})",
+        "Recorder task initialized (display={}x{}, obs_encoder={}, is_hybrid_laptop={}, adapters={}, ffmpeg={})",
         display_size.width,
         display_size.height,
         obs_encoder.as_obs_id(),
+        is_hybrid_laptop,
+        initial_gpu_diag.adapters.len(),
         ffmpeg_bin.display()
     );
 
@@ -773,12 +1222,15 @@ async fn run_recorder_background_loop(
             &current_config,
             obs_encoder,
             &current_paths.cache_dir,
+            is_hybrid_laptop,
         );
 
         if maybe_launch_portable_obs(
             &obs_root,
             current_config.obs_ws_port,
             &managed_obs_pid,
+            &managed_obs_launched_at_ms,
+            &session_journal,
             &mut last_obs_launch_at,
         )
         .await
@@ -790,11 +1242,18 @@ async fn run_recorder_background_loop(
             "OBS WebSocket already listening on 127.0.0.1:{}; attaching without touching portable disk config",
             current_config.obs_ws_port
         );
+        record_obs_lifecycle_event(
+            &session_journal,
+            "attached_existing_obs",
+            format!("ws_port={}", current_config.obs_ws_port),
+        );
     }
 
     let mut logged_disconnect_once = false;
     let mut pending_toggle_after_connect = false;
     let mut pending_obs_restart = false;
+    let mut emitted_igpu_warning_this_session = false;
+    let mut restarted_for_missing_wgc = false;
     let mut warning_deduper = ObsWarningDeduper::default();
 
     loop {
@@ -839,14 +1298,19 @@ async fn run_recorder_background_loop(
                             &obs_root,
                             display_size,
                             obs_encoder,
+                            is_hybrid_laptop,
                             &env,
                             &rough_cut_queue,
+                            &session_journal,
                             &managed_obs_pid,
+                            &managed_obs_launched_at_ms,
+                            &connected_obs_collection,
                             &mut cmd_rx,
                             &mut current_config,
                             &mut current_paths,
                             &mut logged_disconnect_once,
                             &mut pending_toggle_after_connect,
+                            &mut pending_obs_restart,
                             &mut last_obs_launch_at,
                             &mut warning_deduper,
                         )
@@ -871,13 +1335,28 @@ async fn run_recorder_background_loop(
         }
         let is_managed_collection =
             current_collection.as_deref() == Some(OBS_SCENE_COLLECTION_NAME);
+        let cur_managed_pid = managed_obs_pid.load(Ordering::SeqCst);
 
         info!(
             "Connected to OBS WebSocket on 127.0.0.1:{} (collection={:?}, managed_pid={})",
-            current_config.obs_ws_port,
-            current_collection,
-            managed_obs_pid.load(Ordering::SeqCst)
+            current_config.obs_ws_port, current_collection, cur_managed_pid
         );
+        record_obs_lifecycle_event(
+            &session_journal,
+            "obs_connected",
+            format!(
+                "ws_port={}, collection={:?}, managed_pid={}",
+                current_config.obs_ws_port, current_collection, cur_managed_pid
+            ),
+        );
+
+        let mut reconnect_needed = false;
+        let mut reconnect_immediate = false;
+        let mut restart_managed_obs_now = false;
+        let mut ws_changed_reconnect = false;
+        let mut shutdown_requested = false;
+        let mut window_discovery_task: Option<(CancellationToken, tokio::task::JoinHandle<()>)> =
+            None;
 
         if let Err(err) = ws_client
             .set_record_directory(&current_paths.cache_dir)
@@ -888,43 +1367,273 @@ async fn run_recorder_background_loop(
         if let Err(err) = ws_client.set_mic_muted(!current_config.record_mic).await {
             warn!("Failed to sync OBS mic mute state after connect: {err}");
         }
+
+        // Inspect post-launch portable OBS log & refresh Optimus/GPU diagnostics snapshot.
+        let is_managed_portable = should_manage_obs_lifecycle(
+            (cur_managed_pid != 0).then_some(cur_managed_pid),
+            current_collection.as_deref(),
+        );
+        if cur_managed_pid != 0 && is_managed_portable {
+            let launched_ms = managed_obs_launched_at_ms.load(Ordering::SeqCst);
+            let launched_filter = (launched_ms > 0).then_some(launched_ms);
+            let obs_root_for_log = obs_root.clone();
+            let (log_info, pref) = tokio::task::spawn_blocking(move || {
+                let info =
+                    gpu_probe::parse_latest_obs_log_gpu_info(&obs_root_for_log, launched_filter);
+                let obs_exe = commands::resolve_portable_obs_exe(&obs_root_for_log);
+                let pref = gpu_probe::read_obs_gpu_preference(&obs_exe);
+                (info, pref)
+            })
+            .await
+            .unwrap_or_default();
+
+            let updated_diag = {
+                let mut guard = gpu_diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                guard.is_managed_portable_obs = true;
+                if !pending_obs_restart {
+                    guard.restart_pending = false;
+                }
+                guard.obs_gpu_preference = pref;
+                guard.obs_actual_d3d11_adapter = log_info.d3d11_adapter;
+                guard.nvenc_cuda_fallback = log_info.nvenc_cuda_fallback;
+                gpu_probe::evaluate_obs_gpu_mismatch(&mut guard);
+                guard.clone()
+            };
+
+            if let Ok(mut journal) = session_journal.lock() {
+                journal.environment.gpu_diagnostics = Some(updated_diag.clone());
+            }
+            record_obs_lifecycle_event(
+                &session_journal,
+                "obs_gpu_inspected",
+                format!(
+                    "adapter={:?}, on_igpu={}, cuda_fallback={}, pref={:?}",
+                    updated_diag.obs_actual_d3d11_adapter,
+                    updated_diag.obs_running_on_igpu,
+                    updated_diag.nvenc_cuda_fallback,
+                    updated_diag.obs_gpu_preference
+                ),
+            );
+            let _ = app.emit(EVENT_GPU_DIAGNOSTICS_UPDATED, &updated_diag);
+
+            if !pending_obs_restart
+                && (updated_diag.obs_running_on_igpu || updated_diag.nvenc_cuda_fallback)
+                && !emitted_igpu_warning_this_session
+            {
+                emitted_igpu_warning_this_session = true;
+                let msg = updated_diag.warning_message.clone().unwrap_or_else(|| {
+                    "检测到便携 OBS 运行在核显或触发 NVENC 兼容回退，可在「设置 → 录制与热键」中锁定高性能独显".to_string()
+                });
+                let _ = app.emit(EVENT_APP_WARNING, &msg);
+            }
+        } else {
+            let updated_diag = {
+                let mut guard = gpu_diagnostics.lock().unwrap_or_else(|e| e.into_inner());
+                guard.is_managed_portable_obs = false;
+                guard.restart_pending = false;
+                guard.obs_actual_d3d11_adapter = None;
+                guard.nvenc_cuda_fallback = false;
+                guard.obs_running_on_igpu = false;
+                gpu_probe::evaluate_obs_gpu_mismatch(&mut guard);
+                guard.clone()
+            };
+            if let Ok(mut journal) = session_journal.lock() {
+                journal.environment.gpu_diagnostics = Some(updated_diag.clone());
+            }
+            let _ = app.emit(EVENT_GPU_DIAGNOSTICS_UPDATED, &updated_diag);
+        }
+
+        let pubg_running_at_connect = scan_pubg_running(&env).await;
+        publish_pubg_status(&app, pubg_running_at_connect, false);
+
         if is_managed_collection {
-            if let Err(err) = ws_client
-                .apply_capture_mode(current_config.capture_mode)
+            // 1. Unconditionally discover & sync primary monitor_id on connect (Spec §5.2B.2).
+            match ws_client.discover_primary_monitor_id().await {
+                Ok(Some(mon_id)) => {
+                    if let Err(err) = ws_client
+                        .sync_display_capture_monitor(&mon_id, is_hybrid_laptop)
+                        .await
+                    {
+                        warn!(
+                            "Failed to sync discovered primary monitor '{mon_id}' on connect: {err}"
+                        );
+                    } else {
+                        record_obs_lifecycle_event(
+                            &session_journal,
+                            "discover_primary_monitor",
+                            format!("monitor_id={mon_id}, is_hybrid_laptop={is_hybrid_laptop}"),
+                        );
+                    }
+                }
+                Ok(None) => {
+                    record_obs_lifecycle_event(
+                        &session_journal,
+                        "discover_primary_monitor",
+                        "none_found_keeping_fallback",
+                    );
+                }
+                Err(err) => {
+                    warn!("Failed to discover primary OBS monitor_id on connect: {err}");
+                }
+            }
+
+            // 2. Apply configured capture mode (handling missing WGC source safely).
+            match ws_client
+                .apply_capture_mode(current_config.capture_mode, is_hybrid_laptop)
                 .await
             {
-                warn!("Failed to sync OBS capture mode after connect: {err}");
+                Ok(()) => {
+                    restarted_for_missing_wgc = false;
+                    record_obs_lifecycle_event(
+                        &session_journal,
+                        "capture_mode_applied",
+                        format!(
+                            "mode={:?}, is_hybrid_laptop={is_hybrid_laptop}",
+                            current_config.capture_mode
+                        ),
+                    );
+                }
+                Err(err) => {
+                    let err_msg = err.to_string();
+                    if err_msg.contains(MISSING_WINDOW_CAPTURE_ERR_PREFIX) {
+                        match decide_missing_wgc_source_action(
+                            (cur_managed_pid != 0).then_some(cur_managed_pid),
+                            current_collection.as_deref(),
+                        ) {
+                            MissingWgcAction::RestartManagedObs => {
+                                record_obs_lifecycle_event(
+                                    &session_journal,
+                                    "missing_wgc_source_managed",
+                                    "connect_time_restart",
+                                );
+                                if !restarted_for_missing_wgc {
+                                    warn!(
+                                        "Managed portable OBS missing WGC source on connect; restarting once to refresh scene config"
+                                    );
+                                    restarted_for_missing_wgc = true;
+                                    pending_obs_restart = false;
+                                    restart_managed_obs_now = true;
+                                    reconnect_needed = true;
+                                    reconnect_immediate = true;
+                                    logged_disconnect_once = false;
+                                } else {
+                                    warn!(
+                                        "Managed portable OBS still missing WGC source after restart; skipping retry loop"
+                                    );
+                                    let _ = app.emit(
+                                        EVENT_APP_WARNING,
+                                        MANAGED_OBS_MISSING_WGC_FALLBACK_WARNING,
+                                    );
+                                }
+                            }
+                            MissingWgcAction::WarnExternalObs => {
+                                warn!(
+                                    "External OBS missing WGC source on connect; warning user without restart"
+                                );
+                                record_obs_lifecycle_event(
+                                    &session_journal,
+                                    "missing_wgc_source_external",
+                                    "connect_time_warned",
+                                );
+                                let _ =
+                                    app.emit(EVENT_APP_WARNING, EXTERNAL_OBS_MISSING_WGC_WARNING);
+                            }
+                        }
+                    } else {
+                        warn!("Failed to sync OBS capture mode after connect: {err}");
+                    }
+                }
+            }
+
+            // 3. If PUBG is already running on connect, discover and sync its live UnrealWindow target.
+            if !reconnect_needed && pubg_running_at_connect {
+                match ws_client.discover_pubg_window(OBS_GAME_CAPTURE_NAME).await {
+                    Ok(Some(window_id)) => {
+                        if let Err(err) = ws_client
+                            .sync_pubg_window_target(
+                                &window_id,
+                                current_config.capture_pubg_audio_track,
+                            )
+                            .await
+                        {
+                            warn!("Failed to sync PUBG window target on connect: {err}");
+                        } else {
+                            record_obs_lifecycle_event(
+                                &session_journal,
+                                "discover_pubg_window",
+                                format!("on_connect matched={window_id}"),
+                            );
+                        }
+                    }
+                    Ok(None) => {
+                        record_obs_lifecycle_event(
+                            &session_journal,
+                            "discover_pubg_window",
+                            "on_connect_not_found_scheduling_retry",
+                        );
+                        window_discovery_task = Some(spawn_pubg_window_discovery_retry(
+                            Arc::clone(&ws_client),
+                            Arc::clone(&session_journal),
+                            current_config.capture_pubg_audio_track,
+                        ));
+                    }
+                    Err(err) => {
+                        warn!("Failed to discover PUBG window on connect: {err}");
+                    }
+                }
             }
         }
-        sync_obs_audio_devices_on_connect(
-            &app,
-            &app_root,
-            &ws_client,
-            &mut current_config,
-            is_managed_collection,
-        )
-        .await;
+
+        if !reconnect_needed {
+            sync_obs_audio_devices_on_connect(
+                &app,
+                &app_root,
+                &ws_client,
+                &mut current_config,
+                is_managed_collection,
+                &session_journal,
+            )
+            .await;
+        }
 
         let (event_tx, event_rx) = broadcast::channel::<RecorderEvent>(128);
         let event_forwarder = spawn_event_forwarder(app.clone(), event_rx);
-        let mut coordinator = RecorderCoordinator::new(
+        let mut coordinator = RecorderCoordinator::with_journal(
             Arc::clone(&ws_client),
             Arc::clone(&env),
             current_config.clone(),
             current_paths.clone(),
             Arc::clone(&rough_cut_queue),
+            Arc::clone(&session_journal),
             event_tx,
         );
+        coordinator.set_active_encoder(obs_encoder);
 
-        publish_obs_state(&app, coordinator.current_obs_state());
+        if !reconnect_needed
+            && pending_obs_restart
+            && is_managed_portable
+            && !coordinator.has_active_rough_cuts()
+        {
+            info!(
+                "Executing queued managed portable OBS restart immediately after connect (before recording)"
+            );
+            record_obs_lifecycle_event(
+                &session_journal,
+                "restart_executing_on_connect",
+                format!("pid={cur_managed_pid}"),
+            );
+            pending_obs_restart = false;
+            restart_managed_obs_now = true;
+            reconnect_needed = true;
+            reconnect_immediate = true;
+            logged_disconnect_once = false;
+        }
 
-        let mut reconnect_needed = false;
-        let mut reconnect_immediate = false;
-        let mut restart_managed_obs_now = false;
-        let mut ws_changed_reconnect = false;
-        let mut shutdown_requested = false;
+        if !reconnect_needed {
+            publish_obs_state(&app, coordinator.current_obs_state());
+        }
 
-        if pending_toggle_after_connect {
+        if !reconnect_needed && pending_toggle_after_connect {
             pending_toggle_after_connect = false;
             match coordinator.toggle_manual_recording().await {
                 Ok(()) => {}
@@ -942,6 +1651,7 @@ async fn run_recorder_background_loop(
         let mut tick_interval = tokio::time::interval(RECORDER_TICK_INTERVAL);
         tick_interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut ticks_since_health_check: u32 = 0;
+        let mut prev_pubg_running = pubg_running_at_connect;
 
         while !reconnect_needed && !shutdown_requested {
             tokio::select! {
@@ -949,6 +1659,21 @@ async fn run_recorder_background_loop(
                     match coordinator.tick().await {
                         Ok(()) => {
                             warning_deduper.reset();
+
+                            // Debounced PUBG window discovery hook on `false -> true` transition.
+                            let now_pubg_running = coordinator.is_pubg_running();
+                            if !prev_pubg_running && now_pubg_running && is_managed_collection {
+                                cancel_window_discovery(&mut window_discovery_task);
+                                window_discovery_task = Some(spawn_pubg_window_discovery_retry(
+                                    Arc::clone(&ws_client),
+                                    Arc::clone(&session_journal),
+                                    current_config.capture_pubg_audio_track,
+                                ));
+                            } else if prev_pubg_running && !now_pubg_running {
+                                cancel_window_discovery(&mut window_discovery_task);
+                            }
+                            prev_pubg_running = now_pubg_running;
+
                             ticks_since_health_check = ticks_since_health_check.wrapping_add(1);
                             if ticks_since_health_check >= OBS_HEALTH_CHECK_EVERY_TICKS {
                                 ticks_since_health_check = 0;
@@ -988,6 +1713,11 @@ async fn run_recorder_background_loop(
                             current_collection.as_deref(),
                         ) {
                             info!("Recording & rough-cut idle; executing deferred managed OBS restart");
+                            record_obs_lifecycle_event(
+                                &session_journal,
+                                "restart_executing_deferred",
+                                format!("pid={pid}"),
+                            );
                             restart_managed_obs_now = true;
                             reconnect_needed = true;
                             reconnect_immediate = true;
@@ -1027,27 +1757,31 @@ async fn run_recorder_background_loop(
                                 (pid != 0).then_some(pid),
                                 current_collection.as_deref(),
                             );
+                            let busy = matches!(
+                                coordinator.current_obs_state(),
+                                ObsConnectionState::Recording { .. }
+                            ) || coordinator.has_active_rough_cuts();
 
                             // CRITICAL: NEVER write basic.ini / PUBGAutoRec.json while OBS is alive!
                             if requires_restart && managed_lifecycle {
-                                let busy = matches!(
-                                    coordinator.current_obs_state(),
-                                    ObsConnectionState::Recording { .. }
-                                ) || coordinator.has_active_rough_cuts();
-
                                 if busy {
                                     pending_obs_restart = true;
                                     let _ = app.emit(
                                         EVENT_APP_WARNING,
                                         "新音轨/分辨率设置将在本局录屏结束后自动生效",
                                     );
-                                    apply_hot_obs_ws_settings(
+                                    let _ = apply_hot_obs_ws_settings(
+                                        &app,
                                         &ws_client,
                                         &prev_config,
                                         &prev_paths,
                                         &current_config,
                                         &current_paths,
                                         is_managed_collection,
+                                        is_hybrid_laptop,
+                                        &managed_obs_pid,
+                                        current_collection.as_deref(),
+                                        &session_journal,
                                     )
                                     .await;
                                     coordinator.update_config(
@@ -1069,18 +1803,80 @@ async fn run_recorder_background_loop(
                                 reconnect_immediate = true;
                                 logged_disconnect_once = false;
                             } else {
-                                apply_hot_obs_ws_settings(
+                                let needs_wgc_restart = apply_hot_obs_ws_settings(
+                                    &app,
                                     &ws_client,
                                     &prev_config,
                                     &prev_paths,
                                     &current_config,
                                     &current_paths,
                                     is_managed_collection,
+                                    is_hybrid_laptop,
+                                    &managed_obs_pid,
+                                    current_collection.as_deref(),
+                                    &session_journal,
                                 )
                                 .await;
                                 coordinator.update_config(
                                     current_config.clone(),
                                     current_paths.clone(),
+                                );
+                                if needs_wgc_restart && managed_lifecycle {
+                                    if busy {
+                                        pending_obs_restart = true;
+                                        let _ = app.emit(
+                                            EVENT_APP_WARNING,
+                                            "便携 OBS 场景缺少 WGC 捕获源，将在本局录屏结束后自动重启生效",
+                                        );
+                                    } else {
+                                        pending_obs_restart = false;
+                                        restart_managed_obs_now = true;
+                                        reconnect_needed = true;
+                                        reconnect_immediate = true;
+                                        logged_disconnect_once = false;
+                                    }
+                                }
+                            }
+                        }
+                        Some(RecorderCmd::RestartManagedObs) => {
+                            let pid = managed_obs_pid.load(Ordering::SeqCst);
+                            if should_manage_obs_lifecycle(
+                                (pid != 0).then_some(pid),
+                                current_collection.as_deref(),
+                            ) {
+                                let busy = matches!(
+                                    coordinator.current_obs_state(),
+                                    ObsConnectionState::Recording { .. }
+                                ) || coordinator.has_active_rough_cuts();
+                                if busy {
+                                    pending_obs_restart = true;
+                                    record_obs_lifecycle_event(
+                                        &session_journal,
+                                        "restart_deferred",
+                                        "gpu_preference_update_busy",
+                                    );
+                                    let _ = app.emit(
+                                        EVENT_APP_WARNING,
+                                        DEFERRED_GPU_PREF_RESTART_WARNING,
+                                    );
+                                } else {
+                                    info!(
+                                        "Executing immediate managed portable OBS restart (GPU preference updated)"
+                                    );
+                                    record_obs_lifecycle_event(
+                                        &session_journal,
+                                        "restart_immediate",
+                                        "gpu_preference_update_idle",
+                                    );
+                                    pending_obs_restart = false;
+                                    restart_managed_obs_now = true;
+                                    reconnect_needed = true;
+                                    reconnect_immediate = true;
+                                    logged_disconnect_once = false;
+                                }
+                            } else {
+                                warn!(
+                                    "Ignoring RestartManagedObs: connected OBS is not managed portable OBS"
                                 );
                             }
                         }
@@ -1167,6 +1963,7 @@ async fn run_recorder_background_loop(
             }
         }
 
+        cancel_window_discovery(&mut window_discovery_task);
         drop(coordinator);
         let _ = event_forwarder.await;
         drop(ws_client);
@@ -1187,6 +1984,7 @@ async fn run_recorder_background_loop(
 
                 if exited {
                     managed_obs_pid.store(0, Ordering::SeqCst);
+                    managed_obs_launched_at_ms.store(0, Ordering::SeqCst);
                     if let Ok(mut guard) = connected_obs_collection.lock() {
                         *guard = None;
                     }
@@ -1197,11 +1995,14 @@ async fn run_recorder_background_loop(
                         &current_config,
                         obs_encoder,
                         &current_paths.cache_dir,
+                        is_hybrid_laptop,
                     );
                     if maybe_launch_portable_obs(
                         &obs_root,
                         current_config.obs_ws_port,
                         &managed_obs_pid,
+                        &managed_obs_launched_at_ms,
+                        &session_journal,
                         &mut last_obs_launch_at,
                     )
                     .await
@@ -1213,6 +2014,11 @@ async fn run_recorder_background_loop(
                         "Managed portable OBS (pid={pid}) did not exit within {:?}; skipping disk config sync and relaunch",
                         OBS_RESTART_TERMINATE_TIMEOUT
                     );
+                    record_obs_lifecycle_event(
+                        &session_journal,
+                        "restart_terminate_timeout",
+                        format!("pid={pid}"),
+                    );
                     let _ = app.emit(
                         EVENT_APP_WARNING,
                         "便携版 OBS 未在预期时间内关闭，已跳过配置覆写与重启；请稍后手动重启软件生效",
@@ -1223,14 +2029,24 @@ async fn run_recorder_background_loop(
             if let Ok(mut guard) = connected_obs_collection.lock() {
                 *guard = None;
             }
-            if !ws_changed_reconnect
-                && managed_obs_pid.load(Ordering::SeqCst) != 0
-                && !is_obs_ws_port_reachable(current_config.obs_ws_port).await
-            {
-                let stale_pid = managed_obs_pid.swap(0, Ordering::SeqCst);
-                info!(
-                    "Connected managed portable OBS (pid={stale_pid}) exited unexpectedly; cleared stale managed PID"
+            if !ws_changed_reconnect {
+                record_obs_lifecycle_event(
+                    &session_journal,
+                    "obs_disconnected_during_session",
+                    format!(
+                        "ws_port={}, collection={:?}",
+                        current_config.obs_ws_port, current_collection
+                    ),
                 );
+                if managed_obs_pid.load(Ordering::SeqCst) != 0
+                    && !is_obs_ws_port_reachable(current_config.obs_ws_port).await
+                {
+                    let stale_pid = managed_obs_pid.swap(0, Ordering::SeqCst);
+                    managed_obs_launched_at_ms.store(0, Ordering::SeqCst);
+                    info!(
+                        "Connected managed portable OBS (pid={stale_pid}) exited unexpectedly; cleared stale managed PID"
+                    );
+                }
             }
         }
 
@@ -1243,14 +2059,19 @@ async fn run_recorder_background_loop(
                     &obs_root,
                     display_size,
                     obs_encoder,
+                    is_hybrid_laptop,
                     &env,
                     &rough_cut_queue,
+                    &session_journal,
                     &managed_obs_pid,
+                    &managed_obs_launched_at_ms,
+                    &connected_obs_collection,
                     &mut cmd_rx,
                     &mut current_config,
                     &mut current_paths,
                     &mut logged_disconnect_once,
                     &mut pending_toggle_after_connect,
+                    &mut pending_obs_restart,
                     &mut last_obs_launch_at,
                     &mut warning_deduper,
                 )
@@ -1354,10 +2175,10 @@ fn spawn_silent_startup_update_check(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    init_tracing();
-
     let cleanup_old_arg = parse_cleanup_old_arg(std::env::args_os());
     let app_root = commands::resolve_app_root();
+    let (tracing_ring, logs_dir) = init_tracing(&app_root);
+
     let loaded = load_startup_config(&app_root);
     let initial_config = loaded.config.clone();
     let initial_paths = loaded.paths.clone();
@@ -1365,7 +2186,7 @@ pub fn run() {
 
     let ffmpeg_bin = ffmpeg::resolve_ffmpeg_binary(&app_root);
     let initial_pubg_running =
-        RealSystemEnv::new(ffmpeg_bin, initial_paths.demos_dir.clone()).is_pubg_running();
+        RealSystemEnv::new(ffmpeg_bin.clone(), initial_paths.demos_dir.clone()).is_pubg_running();
     let initial_ini_path =
         pubg_settings::resolve_default_pubg_settings_path(initial_paths.demos_dir.as_deref());
     let initial_replay_check = pubg_settings::check_and_fix_pubg_replay_on_startup(
@@ -1379,6 +2200,26 @@ pub fn run() {
         commands::current_utc_ms(),
     )));
 
+    let session_journal = Arc::new(Mutex::new({
+        let mut journal = SessionJournal::default();
+        journal.environment.populate_host_environment();
+        journal.environment.display_version = APP_DISPLAY_VERSION.to_string();
+        journal.environment.semver = APP_SEMVER.to_string();
+        journal.environment.resolved_cache_dir =
+            initial_paths.cache_dir.to_string_lossy().into_owned();
+        journal.environment.resolved_clips_dir =
+            initial_paths.clips_dir.to_string_lossy().into_owned();
+        journal.environment.resolved_export_dir =
+            initial_paths.export_dir.to_string_lossy().into_owned();
+        journal.environment.resolved_demos_dir = initial_paths
+            .demos_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        journal.environment.ffmpeg_bin = ffmpeg_bin.to_string_lossy().into_owned();
+        journal.environment.pubg_replay_check = Some(initial_replay_check.clone());
+        journal
+    }));
+
     let (recorder_tx, recorder_rx) = mpsc::channel::<RecorderCmd>(64);
     let app_state = AppState::new(
         app_root.clone(),
@@ -1387,9 +2228,14 @@ pub fn run() {
         initial_pubg_running,
         initial_replay_check,
         Arc::clone(&rough_cut_queue),
+        tracing_ring,
+        logs_dir,
+        Arc::clone(&session_journal),
     );
     let managed_obs_pid = Arc::clone(&app_state.managed_obs_pid);
+    let managed_obs_launched_at_ms = Arc::clone(&app_state.managed_obs_launched_at_ms);
     let connected_obs_collection = Arc::clone(&app_state.connected_obs_collection);
+    let gpu_diagnostics = Arc::clone(&app_state.gpu_diagnostics);
     let startup_http_client = app_state.http_client.clone();
 
     SecretDirManager::sweep_stale_sessions(
@@ -1490,6 +2336,10 @@ pub fn run() {
             }
 
             let display_size = detect_primary_display_size(&app_handle);
+            if let Ok(mut journal) = session_journal.lock() {
+                journal.environment.display_width = display_size.width;
+                journal.environment.display_height = display_size.height;
+            }
             let recorder_handle = app_handle.clone();
             tauri::async_runtime::spawn(run_recorder_background_loop(
                 recorder_handle,
@@ -1498,7 +2348,10 @@ pub fn run() {
                 initial_config.clone(),
                 initial_paths.clone(),
                 rough_cut_queue,
+                session_journal,
+                gpu_diagnostics,
                 managed_obs_pid,
+                managed_obs_launched_at_ms,
                 connected_obs_collection,
                 recorder_rx,
             ));
@@ -1541,6 +2394,10 @@ pub fn run() {
             commands::download_and_apply_update,
             commands::cancel_update_download,
             commands::confirm_app_exit,
+            commands::get_gpu_diagnostics,
+            commands::set_obs_gpu_preference,
+            commands::get_diagnostic_summary,
+            commands::export_diagnostic_zip,
         ])
         .build(tauri::generate_context!())
         .expect("error while building PUBGAutoRec Tauri application");
