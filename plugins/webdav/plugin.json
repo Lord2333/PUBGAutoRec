@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "webdav",
   "name": "WebDAV / OpenList",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "category": "cloud_drive",
   "description": "标准 WebDAV 流式上传（支持 123云盘 / 坚果云 / OpenList / NAS）",
   "runtime": "native",

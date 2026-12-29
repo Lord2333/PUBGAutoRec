@@ -119,7 +119,58 @@ impl Default for WatermarkConfig {
 pub enum CaptureMode {
     #[default]
     Game,
+    GameFullscreen,
     Display,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportAudioMode {
+    #[default]
+    All,
+    ExcludeMic,
+    GameOnly,
+    Mute,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateSource {
+    #[default]
+    Github,
+    Mirror,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirrorPreset {
+    #[default]
+    GhProxy,
+    #[serde(rename = "ghfast", alias = "gh_fast")]
+    GhFast,
+    Custom,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdaterConfig {
+    pub auto_check_on_startup: bool,
+    pub include_prerelease: bool,
+    pub source: UpdateSource,
+    pub mirror_preset: MirrorPreset,
+    pub custom_mirror_url: String,
+}
+
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        Self {
+            auto_check_on_startup: true,
+            include_prerelease: true,
+            source: UpdateSource::Github,
+            mirror_preset: MirrorPreset::GhProxy,
+            custom_mirror_url: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +206,12 @@ pub struct AppConfig {
     pub max_cache_segment_min: u32,
     pub auto_record_on_pubg: bool,
     pub record_mic: bool,
+    pub close_to_tray: bool,
+    pub auto_enable_pubg_replay: bool,
+    pub desktop_audio_device_id: String,
+    pub mic_audio_device_id: String,
+    pub capture_pubg_audio_track: bool,
+    pub default_export_audio_mode: ExportAudioMode,
     pub delete_cache_after_rough_cut: bool,
     pub delete_zero_event_cache: bool,
     pub manual_hotkey: String,
@@ -165,6 +222,8 @@ pub struct AppConfig {
     pub watermark: WatermarkConfig,
     #[serde(default)]
     pub plugins: PluginsConfig,
+    #[serde(default)]
+    pub updater: UpdaterConfig,
 }
 
 impl Default for AppConfig {
@@ -184,6 +243,12 @@ impl Default for AppConfig {
             max_cache_segment_min: 45,
             auto_record_on_pubg: true,
             record_mic: true,
+            close_to_tray: true,
+            auto_enable_pubg_replay: true,
+            desktop_audio_device_id: "default".to_string(),
+            mic_audio_device_id: "default".to_string(),
+            capture_pubg_audio_track: false,
+            default_export_audio_mode: ExportAudioMode::All,
             delete_cache_after_rough_cut: true,
             delete_zero_event_cache: true,
             manual_hotkey: "F8".to_string(),
@@ -193,6 +258,7 @@ impl Default for AppConfig {
             event_windows: EventWindowsConfig::default(),
             watermark: WatermarkConfig::default(),
             plugins: PluginsConfig::default(),
+            updater: UpdaterConfig::default(),
         }
     }
 }
@@ -570,8 +636,8 @@ mod tests {
             loaded.config.record_resolution,
             RecordResolution::NativeCap1080p
         );
-        assert_eq!(APP_DISPLAY_VERSION, "alpha0.2");
-        assert_eq!(APP_SEMVER, "0.2.0-alpha.2");
+        assert_eq!(APP_DISPLAY_VERSION, "alpha0.3");
+        assert_eq!(APP_SEMVER, "0.3.0-alpha.3");
         assert!(tmp.path().join("config.json").exists());
         assert!(loaded.paths.cache_dir.ends_with("cache") && loaded.paths.cache_dir.is_dir());
         assert!(loaded.paths.clips_dir.ends_with("clips") && loaded.paths.clips_dir.is_dir());
@@ -761,5 +827,62 @@ mod tests {
             Some(tmp.path().join("assets").join("watermark.png"))
         );
         assert!(loaded.warnings.is_empty());
+    }
+
+    #[test]
+    fn version_constants_match_alpha03_and_legacy_alpha02_config_deserializes() {
+        assert_eq!(APP_DISPLAY_VERSION, "alpha0.3");
+        assert_eq!(APP_SEMVER, "0.3.0-alpha.3");
+
+        let legacy_json = r#"{
+            "schema_version": 1,
+            "capture_mode": "game",
+            "obs_ws_port": 44551,
+            "record_mic": true
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).unwrap();
+        assert!(cfg.close_to_tray);
+        assert!(cfg.auto_enable_pubg_replay);
+        assert_eq!(cfg.desktop_audio_device_id, "default");
+        assert_eq!(cfg.mic_audio_device_id, "default");
+        assert!(!cfg.capture_pubg_audio_track);
+        assert_eq!(cfg.default_export_audio_mode, ExportAudioMode::All);
+        assert!(cfg.updater.auto_check_on_startup);
+        assert!(cfg.updater.include_prerelease);
+        assert_eq!(cfg.updater.source, UpdateSource::Github);
+        assert_eq!(cfg.updater.mirror_preset, MirrorPreset::GhProxy);
+        assert_eq!(cfg.updater.custom_mirror_url, "");
+
+        let mode: CaptureMode = serde_json::from_str("\"game_fullscreen\"").unwrap();
+        assert_eq!(mode, CaptureMode::GameFullscreen);
+        assert_eq!(
+            serde_json::to_string(&CaptureMode::GameFullscreen).unwrap(),
+            "\"game_fullscreen\""
+        );
+
+        assert_eq!(
+            serde_json::from_str::<ExportAudioMode>("\"exclude_mic\"").unwrap(),
+            ExportAudioMode::ExcludeMic
+        );
+        assert_eq!(
+            serde_json::from_str::<ExportAudioMode>("\"game_only\"").unwrap(),
+            ExportAudioMode::GameOnly
+        );
+        assert_eq!(
+            serde_json::from_str::<ExportAudioMode>("\"mute\"").unwrap(),
+            ExportAudioMode::Mute
+        );
+        assert_eq!(
+            serde_json::to_string(&MirrorPreset::GhFast).unwrap(),
+            "\"ghfast\""
+        );
+        assert_eq!(
+            serde_json::from_str::<MirrorPreset>("\"ghfast\"").unwrap(),
+            MirrorPreset::GhFast
+        );
+        assert_eq!(
+            serde_json::from_str::<MirrorPreset>("\"gh_fast\"").unwrap(),
+            MirrorPreset::GhFast
+        );
     }
 }

@@ -29,6 +29,10 @@ pub struct ClipEvent {
     pub self_inflicted: bool,
 }
 
+fn default_audio_track_count() -> u8 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchClip {
     pub id: String,
@@ -41,6 +45,10 @@ pub struct MatchClip {
     pub selected: bool,
     pub favorite: bool,
     pub events: Vec<ClipEvent>,
+    #[serde(default = "default_audio_track_count")]
+    pub audio_track_count: u8,
+    #[serde(default)]
+    pub audio_track_labels: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -100,6 +108,8 @@ impl From<PlannedClip> for MatchClip {
             selected: true,
             favorite: false,
             events: clip.events.into_iter().map(ClipEvent::from).collect(),
+            audio_track_count: default_audio_track_count(),
+            audio_track_labels: Vec::new(),
         }
     }
 }
@@ -819,6 +829,8 @@ mod tests {
             selected: true,
             favorite: false,
             events,
+            audio_track_count: default_audio_track_count(),
+            audio_track_labels: Vec::new(),
         }
     }
 
@@ -1503,5 +1515,18 @@ mod tests {
             find_export_meta(&export_dir, "PUBGAutoRec_recovered.mp4"),
             Some(recovered)
         );
+    }
+
+    #[test]
+    fn legacy_match_clip_without_audio_track_fields_defaults_to_single_track() {
+        let raw = r#"{
+            "id": "clip_01", "file": "clip_01.mp4",
+            "match_start_sec": 10.0, "match_end_sec": 50.0,
+            "duration_sec": 40.0, "trim_start_sec": 5.0, "trim_end_sec": 35.0,
+            "selected": true, "favorite": false, "events": []
+        }"#;
+        let clip: MatchClip = serde_json::from_str(raw).unwrap();
+        assert_eq!(clip.audio_track_count, 1);
+        assert!(clip.audio_track_labels.is_empty());
     }
 }

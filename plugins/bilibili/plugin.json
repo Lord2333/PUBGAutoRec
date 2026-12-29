@@ -2,7 +2,7 @@
   "api_version": 1,
   "id": "bilibili",
   "name": "哔哩哔哩 (B站)",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "category": "social",
   "description": "B站 TV 端扫码登录 + upos 多线路分片直传 + App 接口投稿（规避网吧 IP 极验风控）",
   "runtime": "native",
