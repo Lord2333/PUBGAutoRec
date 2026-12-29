@@ -2,32 +2,42 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pubgautorec_core::config::{self, AppConfig, LoadedConfig, ResolvedPaths};
+use pubgautorec_core::config::{self, AppConfig, ExportAudioMode, LoadedConfig, ResolvedPaths};
 use pubgautorec_core::ffmpeg::{self, ExportProgress, ExportSegment};
 use pubgautorec_core::library::{
     self, ExportMetaRecord, ExportedVideoInfo, MatchManifest, MontageDraft, StorageStats,
 };
-use pubgautorec_core::obs_controller::ObsConnectionState;
+use pubgautorec_core::obs_controller::{
+    self, ObsAudioDevices, ObsConnectionState, OBS_SCENE_COLLECTION_NAME,
+};
 use pubgautorec_core::plugins::{
     self, DiscoveredPlugin, MatchMetaPayload, PluginDiscoveryResult, PluginEvent, PluginHost,
     PluginRequest, SecretDirManager,
 };
+use pubgautorec_core::pubg_settings::{self, PubgReplayCheckResult, PubgReplayCheckStatus};
+use pubgautorec_core::recorder_loop::{RealSystemEnv, SystemEnv};
+use pubgautorec_core::rough_cut_queue::{RoughCutJobRecord, RoughCutQueueStore};
+use pubgautorec_core::updater::{self, UpdateCheckResult, UpdateProgress};
 use pubgautorec_core::{AppError, APP_DISPLAY_VERSION, APP_SEMVER};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_global_shortcut::{GlobalShortcut, GlobalShortcutExt, Shortcut, ShortcutState};
 use tauri_plugin_opener::OpenerExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+use crate::tray::{self, TrayMenuHandles};
+
 pub const EVENT_OBS_STATUS: &str = "obs-status";
+pub const EVENT_PUBG_STATUS: &str = "pubg-status";
 pub const EVENT_MATCH_PROCESSED: &str = "match-processed";
+pub const EVENT_ROUGH_CUT_STATUS: &str = "rough-cut-status";
 pub const EVENT_MANUAL_MARK: &str = "manual-mark";
 pub const EVENT_EXPORT_PROGRESS: &str = "export-progress";
 pub const EVENT_EXPORT_FINISHED: &str = "export-finished";
@@ -36,12 +46,18 @@ pub const EVENT_UPLOAD_PROGRESS: &str = "upload-progress";
 pub const EVENT_UPLOAD_FINISHED: &str = "upload-finished";
 pub const EVENT_PLUGIN_QR: &str = "plugin-qr";
 pub const EVENT_CLOSE_CONFIRM_NEEDED: &str = "close-confirm-needed";
+pub const EVENT_UPDATE_AVAILABLE: &str = "update-available";
+pub const EVENT_UPDATE_PROGRESS: &str = "update-progress";
+pub const EVENT_PUBG_REPLAY_ALERT: &str = "pubg-replay-alert";
 
 const PLUGIN_AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 const PLUGIN_AUTH_LOGIN_TIMEOUT: Duration = Duration::from_secs(180);
 const PLUGIN_AUTH_LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
 const FORCE_EXIT_CANCEL_WAIT: Duration = Duration::from_secs(2);
 const FORCE_EXIT_TERMINATE_SETTLE: Duration = Duration::from_millis(500);
+const EXIT_STOP_RECORD_WAIT: Duration = Duration::from_secs(5);
+const EXIT_OBS_TERMINATE_WAIT: Duration = Duration::from_secs(5);
+const RECORDER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BootstrapState {
@@ -54,6 +70,15 @@ pub struct BootstrapState {
     pub montage_draft: MontageDraft,
     pub storage_stats: StorageStats,
     pub obs_state: ObsConnectionState,
+    pub pubg_running: bool,
+    pub rough_cut_jobs: Vec<RoughCutJobRecord>,
+    pub pubg_replay_check: PubgReplayCheckResult,
+    pub available_update: Option<UpdateCheckResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PubgStatusPayload {
+    pub running: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -68,6 +93,8 @@ pub struct ExportSegmentInput {
 pub struct ExportRequest {
     pub label: String,
     pub segments: Vec<ExportSegmentInput>,
+    #[serde(default)]
+    pub audio_mode: Option<ExportAudioMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,12 +183,93 @@ pub struct PluginAuthResultPayload {
     pub message: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActiveWorkloadsSnapshot {
+    pub active_uploads: usize,
+    pub is_recording: bool,
+    pub active_rough_cuts: bool,
+    pub active_export: bool,
+}
+
+impl ActiveWorkloadsSnapshot {
+    pub fn any_active(&self) -> bool {
+        self.active_uploads > 0 || self.is_recording || self.active_rough_cuts || self.active_export
+    }
+
+    pub fn total_active_count(&self) -> usize {
+        self.active_uploads
+            + usize::from(self.is_recording)
+            + usize::from(self.active_rough_cuts)
+            + usize::from(self.active_export)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowCloseAction {
+    HideToTray,
+    PromptActiveWorkloads,
+    ExitImmediately,
+    AllowClose,
+}
+
+/// Decides how `WindowEvent::CloseRequested` should respond based on tray residency mode,
+/// force-exit state, and whether any of the 4 tracked workloads are currently active.
+pub fn decide_window_close_action(
+    close_to_tray: bool,
+    force_exiting: bool,
+    any_active_workloads: bool,
+) -> WindowCloseAction {
+    if force_exiting {
+        return WindowCloseAction::AllowClose;
+    }
+    if close_to_tray {
+        return WindowCloseAction::HideToTray;
+    }
+    if any_active_workloads {
+        WindowCloseAction::PromptActiveWorkloads
+    } else {
+        WindowCloseAction::ExitImmediately
+    }
+}
+
+/// Returns `true` ONLY when PUBGAutoRec owns a spawned managed portable OBS PID AND
+/// verified the connected OBS scene collection is `"PUBGAutoRec"`.
+///
+/// External bring-your-own OBS instances (where `managed_obs_pid` is `None`/`Some(0)` or
+/// the active scene collection differs) MUST never be restarted, structurally mutated,
+/// or terminated.
+pub fn should_manage_obs_lifecycle(
+    managed_obs_pid: Option<u32>,
+    connected_collection: Option<&str>,
+) -> bool {
+    managed_obs_pid.is_some_and(|pid| pid != 0)
+        && connected_collection == Some(OBS_SCENE_COLLECTION_NAME)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseConfirmNeededPayload {
     pub active_count: usize,
+    pub active_uploads: usize,
+    pub is_recording: bool,
+    pub active_rough_cuts: bool,
+    pub active_export: bool,
+    pub reason: String,
 }
 
-#[derive(Debug, Clone)]
+impl CloseConfirmNeededPayload {
+    pub fn from_snapshot(snap: &ActiveWorkloadsSnapshot, reason: impl Into<String>) -> Self {
+        Self {
+            active_count: snap.total_active_count(),
+            active_uploads: snap.active_uploads,
+            is_recording: snap.is_recording,
+            active_rough_cuts: snap.active_rough_cuts,
+            active_export: snap.active_export,
+            reason: reason.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub enum RecorderCmd {
     UpdateConfig {
         config: Box<AppConfig>,
@@ -169,6 +277,17 @@ pub enum RecorderCmd {
     },
     ToggleManualRecording,
     TriggerManualMark,
+    CheckPubgStatus(oneshot::Sender<bool>),
+    ListAudioDevices(oneshot::Sender<Result<ObsAudioDevices, String>>),
+    RetryRoughCut {
+        job_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
+    DismissRoughCut {
+        job_id: String,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+    StopRecordingForExit(oneshot::Sender<()>),
 }
 
 #[derive(Debug, Default)]
@@ -211,6 +330,19 @@ impl ExportJobRegistry {
             .lock()
             .ok()
             .is_some_and(|guard| guard.contains_key(job_id))
+    }
+
+    pub fn active_count(&self) -> usize {
+        let guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        guard.len()
+    }
+
+    pub fn cancel_all(&self) -> usize {
+        let guard = self.tokens.lock().unwrap_or_else(|e| e.into_inner());
+        for token in guard.values() {
+            token.cancel();
+        }
+        guard.len()
     }
 }
 
@@ -344,16 +476,39 @@ impl Drop for AuthSessionGuard {
     }
 }
 
+struct UpdateDownloadGuard<'a> {
+    slot: &'a Mutex<Option<CancellationToken>>,
+}
+
+impl Drop for UpdateDownloadGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.slot.lock() {
+            *guard = None;
+        }
+    }
+}
+
 pub struct AppState {
     pub app_root: PathBuf,
     pub loaded: Mutex<LoadedConfig>,
     pub obs_state: Mutex<ObsConnectionState>,
+    pub pubg_running: Arc<AtomicBool>,
+    pub managed_obs_pid: Arc<AtomicU32>,
+    pub connected_obs_collection: Arc<Mutex<Option<String>>>,
+    pub rough_cut_queue: Arc<Mutex<RoughCutQueueStore>>,
+    pub pubg_replay_check: Mutex<PubgReplayCheckResult>,
+    pub available_update: Mutex<Option<UpdateCheckResult>>,
+    pub update_download_cancel: Mutex<Option<CancellationToken>>,
+    pub pending_update_script: Mutex<Option<PathBuf>>,
+    pub tray_menu: Mutex<Option<TrayMenuHandles>>,
+    pub http_client: updater::reqwest::Client,
     pub recorder_tx: mpsc::Sender<RecorderCmd>,
     pub export_jobs: Arc<ExportJobRegistry>,
     pub plugin_host: Arc<PluginHost>,
     pub upload_jobs: Arc<UploadJobRegistry>,
     pub auth_sessions: Arc<AuthSessionRegistry>,
     pub force_exiting: Arc<AtomicBool>,
+    pub exit_in_progress: Arc<AtomicBool>,
     pub registered_hotkey: Mutex<Option<String>>,
 }
 
@@ -362,6 +517,9 @@ impl AppState {
         app_root: PathBuf,
         loaded: LoadedConfig,
         recorder_tx: mpsc::Sender<RecorderCmd>,
+        initial_pubg_running: bool,
+        initial_replay_check: PubgReplayCheckResult,
+        rough_cut_queue: Arc<Mutex<RoughCutQueueStore>>,
     ) -> Self {
         let secrets = Arc::new(SecretDirManager::new(
             std::env::temp_dir(),
@@ -369,16 +527,31 @@ impl AppState {
         ));
         let ffmpeg_bin = Some(ffmpeg::resolve_ffmpeg_binary(&app_root));
         let plugin_host = Arc::new(PluginHost::new(secrets, ffmpeg_bin));
+        let http_client = updater::build_http_client().unwrap_or_else(|err| {
+            warn!("Failed to build configured updater HTTP client; falling back to default: {err}");
+            updater::reqwest::Client::new()
+        });
         Self {
             app_root,
             loaded: Mutex::new(loaded),
             obs_state: Mutex::new(ObsConnectionState::Disconnected),
+            pubg_running: Arc::new(AtomicBool::new(initial_pubg_running)),
+            managed_obs_pid: Arc::new(AtomicU32::new(0)),
+            connected_obs_collection: Arc::new(Mutex::new(None)),
+            rough_cut_queue,
+            pubg_replay_check: Mutex::new(initial_replay_check),
+            available_update: Mutex::new(None),
+            update_download_cancel: Mutex::new(None),
+            pending_update_script: Mutex::new(None),
+            tray_menu: Mutex::new(None),
+            http_client,
             recorder_tx,
             export_jobs: Arc::new(ExportJobRegistry::new()),
             plugin_host,
             upload_jobs: Arc::new(UploadJobRegistry::new()),
             auth_sessions: Arc::new(AuthSessionRegistry::new()),
             force_exiting: Arc::new(AtomicBool::new(false)),
+            exit_in_progress: Arc::new(AtomicBool::new(false)),
             registered_hotkey: Mutex::new(None),
         }
     }
@@ -395,6 +568,52 @@ impl AppState {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or(ObsConnectionState::Disconnected)
+    }
+
+    pub fn snapshot_pubg_replay_check(&self) -> PubgReplayCheckResult {
+        self.pubg_replay_check
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|_| PubgReplayCheckResult {
+                status: PubgReplayCheckStatus::FileNotFound,
+                ini_path: String::new(),
+                was_readonly_restored: false,
+                message: String::new(),
+            })
+    }
+
+    pub fn snapshot_available_update(&self) -> Option<UpdateCheckResult> {
+        self.available_update
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub fn snapshot_rough_cut_jobs(&self) -> Vec<RoughCutJobRecord> {
+        self.rough_cut_queue
+            .lock()
+            .map(|guard| guard.list())
+            .unwrap_or_default()
+    }
+
+    pub fn active_workloads_snapshot(&self) -> ActiveWorkloadsSnapshot {
+        let active_uploads = self.upload_jobs.active_count();
+        let is_recording = matches!(
+            self.snapshot_obs_state(),
+            ObsConnectionState::Recording { .. }
+        );
+        let active_rough_cuts = self
+            .rough_cut_queue
+            .lock()
+            .map(|guard| guard.has_active())
+            .unwrap_or(false);
+        let active_export = self.export_jobs.active_count() > 0;
+        ActiveWorkloadsSnapshot {
+            active_uploads,
+            is_recording,
+            active_rough_cuts,
+            active_export,
+        }
     }
 }
 
@@ -528,7 +747,9 @@ fn bind_manual_mark_shortcut(
 /// previously active shortcut so the user does not lose their working binding.
 pub fn register_manual_hotkey(app: &AppHandle, hotkey: &str) -> Result<(), String> {
     if app.try_state::<GlobalShortcut<tauri::Wry>>().is_none() {
-        warn!("Global shortcut plugin is not active on this environment; skipping hotkey '{hotkey}'");
+        warn!(
+            "Global shortcut plugin is not active on this environment; skipping hotkey '{hotkey}'"
+        );
         return Err("全局热键服务在当前桌面环境下不可用".to_string());
     }
 
@@ -647,8 +868,9 @@ pub fn resolve_open_target(
                 raw_path.to_path_buf()
             };
 
-            let canonical = fs::canonicalize(&candidate)
-                .map_err(|err| format!("Target file does not exist or cannot be accessed: {err}"))?;
+            let canonical = fs::canonicalize(&candidate).map_err(|err| {
+                format!("Target file does not exist or cannot be accessed: {err}")
+            })?;
 
             if !canonical.is_file() {
                 return Err("reveal_file target must be an existing file".to_string());
@@ -786,7 +1008,10 @@ fn strip_windows_verbatim_prefix(path: &Path) -> String {
 
 /// Validates and canonicalizes a file path for upload, ensuring it exists, is a regular file,
 /// contains no path traversal (`..`) or NUL bytes, and resides within PUBGAutoRec managed dirs.
-pub fn resolve_upload_file(raw_path: &str, paths: &ResolvedPaths) -> Result<(PathBuf, u64), String> {
+pub fn resolve_upload_file(
+    raw_path: &str,
+    paths: &ResolvedPaths,
+) -> Result<(PathBuf, u64), String> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
         return Err("待上传文件路径不能为空".to_string());
@@ -812,11 +1037,10 @@ pub fn resolve_upload_file(raw_path: &str, paths: &ResolvedPaths) -> Result<(Pat
         raw_p.to_path_buf()
     };
 
-    let canonical = fs::canonicalize(&candidate)
-        .map_err(|err| format!("待上传文件不存在或无法访问: {err}"))?;
+    let canonical =
+        fs::canonicalize(&candidate).map_err(|err| format!("待上传文件不存在或无法访问: {err}"))?;
 
-    let meta =
-        fs::metadata(&canonical).map_err(|err| format!("无法读取待上传文件信息: {err}"))?;
+    let meta = fs::metadata(&canonical).map_err(|err| format!("无法读取待上传文件信息: {err}"))?;
     if !meta.is_file() {
         return Err("待上传目标必须是有效文件".to_string());
     }
@@ -845,9 +1069,7 @@ fn find_plugin_by_id(plugins_dir: &Path, plugin_id: &str) -> Result<DiscoveredPl
         .plugins
         .into_iter()
         .find(|p| p.manifest.id == plugin_id)
-        .ok_or_else(|| {
-            format!("未找到插件 '{plugin_id}'（请检查 ./plugins 目录或刷新插件列表）")
-        })
+        .ok_or_else(|| format!("未找到插件 '{plugin_id}'（请检查 ./plugins 目录或刷新插件列表）"))
 }
 
 fn build_upload_finished_payload(
@@ -938,7 +1160,7 @@ fn resolve_portable_relative(app_root: &Path, rel: &str) -> PathBuf {
     out
 }
 
-fn current_utc_ms() -> i64 {
+pub fn current_utc_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(i64::MAX as u128) as i64)
@@ -949,6 +1171,10 @@ fn current_utc_ms() -> i64 {
 pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState, String> {
     let loaded = state.snapshot_loaded()?;
     let obs_state = state.snapshot_obs_state();
+    let pubg_running = state.pubg_running.load(Ordering::SeqCst);
+    let rough_cut_jobs = state.snapshot_rough_cut_jobs();
+    let pubg_replay_check = state.snapshot_pubg_replay_check();
+    let available_update = state.snapshot_available_update();
 
     let matches = library::list_matches(&loaded.paths.clips_dir).map_err(|e| e.to_string())?;
     let montage_draft =
@@ -969,6 +1195,10 @@ pub fn get_bootstrap_state(state: State<'_, AppState>) -> Result<BootstrapState,
         montage_draft,
         storage_stats,
         obs_state,
+        pubg_running,
+        rough_cut_jobs,
+        pubg_replay_check,
+        available_update,
     })
 }
 
@@ -1000,6 +1230,12 @@ pub async fn save_app_config(
         config.plugins.ephemeral_auth_on_exit,
         &paths.plugins_dir,
     );
+
+    if paths.cache_dir != previous_loaded.paths.cache_dir {
+        if let Ok(mut queue) = state.rough_cut_queue.lock() {
+            queue.switch_cache_dir(&paths.cache_dir, current_utc_ms());
+        }
+    }
 
     sync_asset_scope(&app, &paths);
 
@@ -1141,17 +1377,47 @@ pub fn save_montage_draft(state: State<'_, AppState>, draft: MontageDraft) -> Re
     library::save_montage_draft(&clips_dir, &draft).map_err(|e| e.to_string())
 }
 
+fn lookup_manifest_audio_tracks(
+    clips_dir: &Path,
+    items: &[(String, String, f64, f64)],
+) -> Vec<Option<u8>> {
+    let mut cache: HashMap<String, Option<MatchManifest>> = HashMap::new();
+    let mut out = Vec::with_capacity(items.len());
+    for (match_folder, clip_id, _, _) in items {
+        let manifest_opt = cache.entry(match_folder.clone()).or_insert_with(|| {
+            if library::validate_safe_folder_name(match_folder).is_err() {
+                return None;
+            }
+            let manifest_path = clips_dir.join(match_folder).join("events.json");
+            let bytes = fs::read(&manifest_path).ok()?;
+            serde_json::from_slice::<MatchManifest>(&bytes).ok()
+        });
+        let count = manifest_opt
+            .as_ref()
+            .and_then(|m| m.clips.iter().find(|c| c.id == *clip_id))
+            .map(|c| c.audio_track_count);
+        out.push(count);
+    }
+    out
+}
+
 #[tauri::command]
 pub async fn start_export(
     app: AppHandle,
     state: State<'_, AppState>,
     req: ExportRequest,
 ) -> Result<ExportStarted, String> {
+    if state.force_exiting.load(Ordering::SeqCst) {
+        return Err("应用正在退出，无法启动新的导出任务".to_string());
+    }
     if req.segments.is_empty() {
         return Err("请至少选择 1 个片段再开始导出".to_string());
     }
 
     let loaded = state.snapshot_loaded()?;
+    let audio_mode = req
+        .audio_mode
+        .unwrap_or(loaded.config.default_export_audio_mode);
     let items: Vec<(String, String, f64, f64)> = req
         .segments
         .iter()
@@ -1167,27 +1433,33 @@ pub async fn start_export(
 
     let resolved_clips =
         library::resolve_clip_paths(&loaded.paths.clips_dir, &items).map_err(|e| e.to_string())?;
+    let manifest_audio_counts = lookup_manifest_audio_tracks(&loaded.paths.clips_dir, &items);
 
     let ffmpeg_bin = ffmpeg::resolve_ffmpeg_binary(&state.app_root);
     let probe_bin = ffmpeg_bin.clone();
     let segments = tokio::task::spawn_blocking(move || -> Result<Vec<ExportSegment>, String> {
         let mut out = Vec::with_capacity(resolved_clips.len());
-        for (clip_path, trim_start_sec, trim_end_sec) in resolved_clips {
-            let has_audio = match ffmpeg::probe_media_info(&probe_bin, &clip_path) {
-                Ok((_, has_audio)) => has_audio,
+        for ((clip_path, trim_start_sec, trim_end_sec), manifest_count) in
+            resolved_clips.into_iter().zip(manifest_audio_counts)
+        {
+            let audio_stream_count = match ffmpeg::probe_media_streams(&probe_bin, &clip_path) {
+                Ok(info) => info.audio_stream_count,
                 Err(err) => {
+                    let fallback = manifest_count.unwrap_or(0);
                     warn!(
-                        "Failed to probe media info for '{}', treating segment as video-only: {err}",
+                        "Failed to probe media streams for '{}', falling back to manifest audio_track_count={fallback}: {err}",
                         clip_path.display()
                     );
-                    false
+                    fallback
                 }
             };
+            let has_audio = audio_stream_count > 0;
             out.push(ExportSegment {
                 clip_path,
                 trim_start_sec,
                 trim_end_sec,
                 has_audio,
+                audio_stream_count,
             });
         }
         Ok(out)
@@ -1210,7 +1482,8 @@ pub async fn start_export(
     );
     let job_id = Uuid::new_v4().to_string();
 
-    let cancel_token = state.export_jobs.register(job_id.clone());
+    let cancel_token =
+        try_register_export_job(&state.export_jobs, &state.force_exiting, job_id.clone())?;
     let export_jobs = Arc::clone(&state.export_jobs);
     let app_for_task = app.clone();
     let job_id_for_task = job_id.clone();
@@ -1229,6 +1502,7 @@ pub async fn start_export(
             &segments,
             &watermark,
             resolved_watermark_image.as_deref(),
+            audio_mode,
             &output_path_for_task,
             cancel_token.clone(),
             move |progress: ExportProgress| {
@@ -1246,7 +1520,10 @@ pub async fn start_export(
         export_jobs.remove(&job_id_for_task);
 
         let finished = match result {
-            Ok(()) => {
+            Ok(fallback_warnings) => {
+                for warning in fallback_warnings {
+                    let _ = app_for_task.emit(EVENT_APP_WARNING, &warning);
+                }
                 export_meta.created_at_ms = current_utc_ms();
                 if let Err(err) = library::record_export_meta(&export_dir_for_task, export_meta) {
                     warn!(
@@ -1306,9 +1583,7 @@ pub fn cancel_export(state: State<'_, AppState>, job_id: String) -> Result<(), S
 }
 
 #[tauri::command]
-pub fn list_exported_videos(
-    state: State<'_, AppState>,
-) -> Result<Vec<ExportedVideoInfo>, String> {
+pub fn list_exported_videos(state: State<'_, AppState>) -> Result<Vec<ExportedVideoInfo>, String> {
     let export_dir = state.snapshot_loaded()?.paths.export_dir;
     library::list_exported_videos(&export_dir).map_err(|e| e.to_string())
 }
@@ -1323,15 +1598,17 @@ pub fn get_storage_stats(state: State<'_, AppState>) -> Result<StorageStats, Str
     ))
 }
 
-#[tauri::command]
-pub fn open_folder(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    kind: String,
-    path: Option<String>,
+/// Shared folder-opening helper used by both the `open_folder` IPC command and the system tray.
+pub fn open_managed_folder_now(
+    app: &AppHandle,
+    kind: &str,
+    path: Option<&str>,
 ) -> Result<(), String> {
+    let state = app
+        .try_state::<AppState>()
+        .ok_or_else(|| "Application state unavailable".to_string())?;
     let paths = state.snapshot_loaded()?.paths;
-    let target = resolve_open_target(&kind, path.as_deref(), &paths)?;
+    let target = resolve_open_target(kind, path, &paths)?;
 
     match target {
         OpenTarget::OpenDir(dir) => {
@@ -1345,6 +1622,16 @@ pub fn open_folder(
             .reveal_item_in_dir(&file)
             .map_err(|err| format!("Failed to reveal file '{}': {err}", file.display())),
     }
+}
+
+#[tauri::command]
+pub fn open_folder(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    kind: String,
+    path: Option<String>,
+) -> Result<(), String> {
+    open_managed_folder_now(&app, &kind, path.as_deref())
 }
 
 #[tauri::command]
@@ -1682,11 +1969,8 @@ pub async fn start_upload(
     };
 
     let job_id = Uuid::new_v4().to_string();
-    let cancel_token = try_insert_upload_job(
-        &state.upload_jobs,
-        &state.force_exiting,
-        job_id.clone(),
-    )?;
+    let cancel_token =
+        try_insert_upload_job(&state.upload_jobs, &state.force_exiting, job_id.clone())?;
     let plugin_host = Arc::clone(&state.plugin_host);
     let upload_jobs = Arc::clone(&state.upload_jobs);
     let app_for_task = app.clone();
@@ -1817,6 +2101,22 @@ pub fn try_register_auth_session(
     Ok(token)
 }
 
+/// Registers an export job token and immediately re-checks `force_exiting` so a concurrent
+/// shutdown cannot miss a newly started export job after `cancel_all()`.
+pub fn try_register_export_job(
+    export_jobs: &ExportJobRegistry,
+    force_exiting: &AtomicBool,
+    job_id: String,
+) -> Result<CancellationToken, String> {
+    let token = export_jobs.register(job_id.clone());
+    if force_exiting.load(Ordering::SeqCst) {
+        token.cancel();
+        export_jobs.remove(&job_id);
+        return Err("应用正在退出，无法启动新的导出任务".to_string());
+    }
+    Ok(token)
+}
+
 /// Synchronously cancels all tracked upload/auth tokens, terminates any live plugin
 /// subprocess trees (including Windows Job Objects), and deletes this run's ephemeral
 /// `%TEMP%/PUBGAutoRec-session-*` directory.
@@ -1887,24 +2187,197 @@ pub async fn wait_and_terminate_before_exit(
     terminated
 }
 
-#[tauri::command]
-pub async fn confirm_exit_cancel_uploads(
-    app: AppHandle,
-    state: State<'_, AppState>,
-) -> Result<(), String> {
-    state.force_exiting.store(true, Ordering::SeqCst);
-    let cancelled_uploads = state.upload_jobs.cancel_all();
-    let cancelled_auth = state.auth_sessions.cancel_all();
-    info!(
-        "Force exit confirmed: cancelling {cancelled_uploads} active upload(s) and {cancelled_auth} auth session(s)"
-    );
+/// Updates `AppState.pubg_running`, broadcasts `pubg-status`, and refreshes system tray labels.
+pub fn publish_pubg_status(app: &AppHandle, running: bool, force_emit: bool) {
+    let changed = if let Some(state) = app.try_state::<AppState>() {
+        state.pubg_running.swap(running, Ordering::SeqCst) != running
+    } else {
+        true
+    };
+    if changed || force_emit {
+        let _ = app.emit(EVENT_PUBG_STATUS, &PubgStatusPayload { running });
+        tray::sync_tray_state(app);
+    }
+}
 
+fn is_cmd_safe_path_segment(seg: &std::ffi::OsStr) -> bool {
+    let Some(s) = seg.to_str() else {
+        return false;
+    };
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Computes `(working_dir, script_arg)` for launching `cmd.exe /C <script_arg>` on Windows.
+///
+/// When `script_path` is `<app_root>/updates/apply_update.cmd` (safe ASCII parent & filename
+/// under a non-empty grandparent), sets `working_dir = Some(<app_root>)` and
+/// `script_arg = updates/apply_update.cmd` (`updates\apply_update.cmd` on Windows) so:
+/// 1. Neither `cmd.exe` nor the newly spawned `PUBGAutoRec_<ver>.exe` holds a CWD handle lock
+///    on `<app_root>/updates/`, allowing startup cleanup to delete `updates/` cleanly;
+/// 2. `<app_root>` paths with spaces, Chinese characters, or `cmd.exe` metacharacters
+///    (`&|^()%!;,=`) never reach `cmd.exe /C` quote-stripping.
+pub fn plan_apply_update_cmd(script_path: &Path) -> (Option<PathBuf>, std::ffi::OsString) {
+    if let (Some(parent), Some(file_name)) = (script_path.parent(), script_path.file_name()) {
+        if !parent.as_os_str().is_empty() && is_cmd_safe_path_segment(file_name) {
+            if let (Some(grandparent), Some(parent_name)) = (parent.parent(), parent.file_name()) {
+                if !grandparent.as_os_str().is_empty() && is_cmd_safe_path_segment(parent_name) {
+                    let rel = Path::new(parent_name).join(file_name);
+                    return (Some(grandparent.to_path_buf()), rel.into_os_string());
+                }
+            }
+            return (Some(parent.to_path_buf()), file_name.to_os_string());
+        }
+    }
+
+    (
+        script_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf),
+        script_path.as_os_str().to_os_string(),
+    )
+}
+
+/// Spawns `<app_root>/updates/apply_update.cmd` detached (`CREATE_NO_WINDOW` on Windows)
+/// right before the old executable exits.
+pub fn spawn_apply_update_script(script_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        let (cwd, script_arg) = plan_apply_update_cmd(script_path);
+        let mut cmd = std::process::Command::new("cmd.exe");
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        cmd.arg("/C")
+            .arg(script_arg)
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|err| format!("无法启动更新脚本 '{}': {err}", script_path.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        info!(
+            "Non-Windows host: skipping detached cmd.exe spawn for '{}'",
+            script_path.display()
+        );
+        Ok(())
+    }
+}
+
+/// Requests a real application exit (`"exit"` or `"update"`).
+///
+/// Inspects all 4 active workload categories (`active_uploads`, `is_recording`,
+/// `active_rough_cuts`, `active_export`). If any is active, restores the main window and
+/// emits `close-confirm-needed`; otherwise immediately runs [`execute_graceful_exit`].
+pub fn request_true_exit(app: &AppHandle, reason: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        app.exit(0);
+        return;
+    };
+    if state.force_exiting.load(Ordering::SeqCst) {
+        return;
+    }
+
+    let snap = state.active_workloads_snapshot();
+    if snap.any_active() {
+        tray::restore_main_window(app);
+        let payload = CloseConfirmNeededPayload::from_snapshot(&snap, reason);
+        if let Err(err) = app.emit(EVENT_CLOSE_CONFIRM_NEEDED, &payload) {
+            warn!("Failed to emit close-confirm-needed event: {err}");
+        }
+        return;
+    }
+
+    execute_graceful_exit(app, reason);
+}
+
+/// Executes the ordered graceful exit sequence:
+/// 1. `StopRecordingForExit` (up to 5s) so OBS finalizes cache MP4 `moov` cleanly
+/// 2. Cancel active export/upload/auth tasks & wipe ephemeral plugin secrets
+/// 3. Terminate ONLY managed portable OBS (`should_manage_obs_lifecycle == true`, up to 5s)
+/// 4. If `reason == "update"` and a verified `apply_update.cmd` is staged, spawn it detached
+/// 5. Set `force_exiting = true` and exit the Tauri runtime (`app.exit(0)`)
+pub fn execute_graceful_exit(app: &AppHandle, reason: &str) {
+    let Some(state) = app.try_state::<AppState>() else {
+        app.exit(0);
+        return;
+    };
+
+    state.force_exiting.store(true, Ordering::SeqCst);
+    if state.exit_in_progress.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    if let Ok(guard) = state.update_download_cancel.lock() {
+        if let Some(token) = guard.as_ref() {
+            token.cancel();
+        }
+    }
+
+    let normalized_reason = if reason.eq_ignore_ascii_case("update") {
+        "update".to_string()
+    } else {
+        "exit".to_string()
+    };
+
+    let script_to_run = if normalized_reason == "update" {
+        state
+            .pending_update_script
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+    } else {
+        None
+    };
+
+    let recorder_tx = state.recorder_tx.clone();
+    let export_jobs = Arc::clone(&state.export_jobs);
     let upload_jobs = Arc::clone(&state.upload_jobs);
     let auth_sessions = Arc::clone(&state.auth_sessions);
     let plugin_host = Arc::clone(&state.plugin_host);
+    let managed_obs_pid = Arc::clone(&state.managed_obs_pid);
+    let connected_obs_collection = Arc::clone(&state.connected_obs_collection);
     let app_for_exit = app.clone();
 
     tauri::async_runtime::spawn(async move {
+        // 1. Gracefully stop OBS recording first so active cache MP4 writes `moov` cleanly.
+        let (stop_tx, stop_rx) = oneshot::channel();
+        if recorder_tx
+            .send(RecorderCmd::StopRecordingForExit(stop_tx))
+            .await
+            .is_ok()
+            && tokio::time::timeout(EXIT_STOP_RECORD_WAIT, stop_rx)
+                .await
+                .is_err()
+        {
+            warn!("Timed out waiting for OBS StopRecordingForExit during app exit");
+        }
+
+        // 2. Cancel active exports, uploads, and plugin auth sessions; wipe ephemeral secrets.
+        let cancelled_exports = export_jobs.cancel_all();
+        let cancelled_uploads = upload_jobs.cancel_all();
+        let cancelled_auth = auth_sessions.cancel_all();
+        if cancelled_exports > 0 || cancelled_uploads > 0 || cancelled_auth > 0 {
+            info!(
+                "Graceful exit ({normalized_reason}): cancelled {cancelled_exports} export(s), {cancelled_uploads} upload(s), {cancelled_auth} auth session(s)"
+            );
+        }
+
+        let export_deadline = tokio::time::Instant::now() + FORCE_EXIT_CANCEL_WAIT;
+        while export_jobs.active_count() > 0 && tokio::time::Instant::now() < export_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
         wait_and_terminate_before_exit(
             &upload_jobs,
             &auth_sessions,
@@ -1913,10 +2386,352 @@ pub async fn confirm_exit_cancel_uploads(
             FORCE_EXIT_TERMINATE_SETTLE,
         )
         .await;
+
+        // 3. Terminate ONLY managed portable OBS (NEVER touch external user OBS).
+        let pid = managed_obs_pid.load(Ordering::SeqCst);
+        let pid_opt = (pid != 0).then_some(pid);
+        let collection = connected_obs_collection
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if should_manage_obs_lifecycle(pid_opt, collection.as_deref()) {
+            info!("Gracefully closing managed portable OBS (pid={pid}) before exit");
+            let exited = tokio::task::spawn_blocking(move || {
+                obs_controller::terminate_managed_obs(pid, EXIT_OBS_TERMINATE_WAIT)
+            })
+            .await
+            .unwrap_or(false);
+            if !exited {
+                debug!("Managed portable OBS (pid={pid}) did not report exit within timeout");
+            }
+            managed_obs_pid.store(0, Ordering::SeqCst);
+        }
+
+        // 4. Launch detached update helper script right before exiting (update flow only).
+        if normalized_reason == "update" {
+            if let Some(script_path) = script_to_run {
+                if let Err(err) = spawn_apply_update_script(&script_path) {
+                    warn!(
+                        "Failed to spawn update script '{}': {err}",
+                        script_path.display()
+                    );
+                    let _ = app_for_exit.emit(
+                        EVENT_APP_WARNING,
+                        format!("启动更新脚本失败：{err}，请手动运行新版主程序"),
+                    );
+                }
+            }
+        }
+
+        // 5. Terminate Tauri application cleanly.
         app_for_exit.exit(0);
     });
+}
 
+#[tauri::command]
+pub async fn check_pubg_status(app: AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let (tx, rx) = oneshot::channel();
+    let running = match state
+        .recorder_tx
+        .send(RecorderCmd::CheckPubgStatus(tx))
+        .await
+    {
+        Ok(()) => match tokio::time::timeout(RECORDER_RPC_TIMEOUT, rx).await {
+            Ok(Ok(running)) => running,
+            _ => {
+                let ffmpeg_bin = ffmpeg::resolve_ffmpeg_binary(&state.app_root);
+                let demos_dir = state
+                    .snapshot_loaded()
+                    .ok()
+                    .and_then(|loaded| loaded.paths.demos_dir);
+                tokio::task::spawn_blocking(move || {
+                    RealSystemEnv::new(ffmpeg_bin, demos_dir).is_pubg_running()
+                })
+                .await
+                .map_err(|err| format!("检测 PUBG 进程状态失败: {err}"))?
+            }
+        },
+        Err(_) => {
+            let ffmpeg_bin = ffmpeg::resolve_ffmpeg_binary(&state.app_root);
+            let demos_dir = state
+                .snapshot_loaded()
+                .ok()
+                .and_then(|loaded| loaded.paths.demos_dir);
+            tokio::task::spawn_blocking(move || {
+                RealSystemEnv::new(ffmpeg_bin, demos_dir).is_pubg_running()
+            })
+            .await
+            .map_err(|err| format!("检测 PUBG 进程状态失败: {err}"))?
+        }
+    };
+
+    publish_pubg_status(&app, running, true);
+    Ok(running)
+}
+
+#[tauri::command]
+pub async fn check_pubg_replay_setting(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    auto_fix: bool,
+    force_insert: Option<bool>,
+) -> Result<PubgReplayCheckResult, String> {
+    let loaded = state.snapshot_loaded()?;
+    let demos_dir = loaded.paths.demos_dir.clone();
+    let ffmpeg_bin = ffmpeg::resolve_ffmpeg_binary(&state.app_root);
+    let force_insert_flag = force_insert.unwrap_or(false);
+
+    // Always scan live PUBG process state right before touching GameUserSettings.ini
+    // so we strictly uphold the running-game never-write invariant.
+    let (pubg_running, result) = tokio::task::spawn_blocking(move || {
+        let running = RealSystemEnv::new(ffmpeg_bin, demos_dir.clone()).is_pubg_running();
+        let ini_path = pubg_settings::resolve_default_pubg_settings_path(demos_dir.as_deref());
+        let res = pubg_settings::check_and_fix_pubg_replay_on_startup(
+            ini_path.as_deref(),
+            running,
+            auto_fix,
+            force_insert_flag,
+        );
+        (running, res)
+    })
+    .await
+    .map_err(|err| format!("检查 PUBG 回放配置失败: {err}"))?;
+
+    publish_pubg_status(&app, pubg_running, false);
+
+    if let Ok(mut guard) = state.pubg_replay_check.lock() {
+        *guard = result.clone();
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn list_obs_audio_devices(state: State<'_, AppState>) -> Result<ObsAudioDevices, String> {
+    let (tx, rx) = oneshot::channel();
+    state
+        .recorder_tx
+        .send(RecorderCmd::ListAudioDevices(tx))
+        .await
+        .map_err(|err| format!("录屏后台服务不可用: {err}"))?;
+
+    match tokio::time::timeout(RECORDER_RPC_TIMEOUT, rx).await {
+        Ok(Ok(result)) => result,
+        Ok(Err(_)) => Err("获取 OBS 音频设备列表失败：后台通道已关闭".to_string()),
+        Err(_) => Err("获取 OBS 音频设备列表超时，请确认 OBS 已连接".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn retry_rough_cut(state: State<'_, AppState>, job_id: String) -> Result<(), String> {
+    if job_id.trim().is_empty() {
+        return Err("无效的粗剪任务 ID".to_string());
+    }
+    let (tx, rx) = oneshot::channel();
+    state
+        .recorder_tx
+        .send(RecorderCmd::RetryRoughCut { job_id, reply: tx })
+        .await
+        .map_err(|err| format!("录屏后台服务不可用: {err}"))?;
+
+    rx.await
+        .map_err(|_| "重试粗剪失败：后台任务意外中断".to_string())?
+}
+
+#[tauri::command]
+pub async fn dismiss_rough_cut_job(
+    state: State<'_, AppState>,
+    job_id: String,
+) -> Result<(), String> {
+    if job_id.trim().is_empty() {
+        return Err("无效的粗剪任务 ID".to_string());
+    }
+    let (tx, rx) = oneshot::channel();
+    state
+        .recorder_tx
+        .send(RecorderCmd::DismissRoughCut { job_id, reply: tx })
+        .await
+        .map_err(|err| format!("录屏后台服务不可用: {err}"))?;
+
+    match tokio::time::timeout(RECORDER_RPC_TIMEOUT, rx).await {
+        Ok(Ok(Ok(_))) => Ok(()),
+        Ok(Ok(Err(err))) => Err(err),
+        Ok(Err(_)) => Err("清除粗剪记录失败：后台通道已关闭".to_string()),
+        Err(_) => Err("清除粗剪记录超时".to_string()),
+    }
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UpdateCheckResult, String> {
+    let updater_cfg = state.snapshot_loaded()?.config.updater;
+    let result =
+        updater::check_for_updates(&state.http_client, &updater_cfg, APP_SEMVER, None, None)
+            .await
+            .map_err(|err| err.to_string())?;
+
+    if let Ok(mut guard) = state.available_update.lock() {
+        *guard = Some(result.clone());
+    }
+    if result.has_update {
+        let _ = app.emit(EVENT_UPDATE_AVAILABLE, &result);
+    }
+
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn download_and_apply_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    if state.force_exiting.load(Ordering::SeqCst) {
+        return Err("应用正在退出，无法执行更新".to_string());
+    }
+
+    let updater_cfg = state.snapshot_loaded()?.config.updater;
+    let update = match state.snapshot_available_update() {
+        Some(existing) if existing.has_update => existing,
+        _ => {
+            let fresh = updater::check_for_updates(
+                &state.http_client,
+                &updater_cfg,
+                APP_SEMVER,
+                None,
+                None,
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+            if let Ok(mut guard) = state.available_update.lock() {
+                *guard = Some(fresh.clone());
+            }
+            if !fresh.has_update {
+                return Err("当前已是最新版本，无需更新".to_string());
+            }
+            fresh
+        }
+    };
+
+    if !update.can_auto_apply {
+        return Err(
+            "当前更新缺少独立安装包或 SHA-256 校验和，请点击「浏览器打开 Release 页」手动下载"
+                .to_string(),
+        );
+    }
+
+    let cancel_token = {
+        let mut guard = state
+            .update_download_cancel
+            .lock()
+            .map_err(|_| "更新状态锁异常".to_string())?;
+        if guard.as_ref().is_some_and(|tok| !tok.is_cancelled()) {
+            return Err("已有更新正在下载中，请稍候".to_string());
+        }
+        let token = CancellationToken::new();
+        *guard = Some(token.clone());
+        token
+    };
+    let _download_guard = UpdateDownloadGuard {
+        slot: &state.update_download_cancel,
+    };
+
+    let app_for_progress = app.clone();
+    let total_hint = update.size_bytes.unwrap_or(0);
+    let download_res = updater::download_and_verify_update(
+        &state.http_client,
+        &state.app_root,
+        &update,
+        &updater_cfg,
+        cancel_token.clone(),
+        move |progress: UpdateProgress| {
+            let _ = app_for_progress.emit(EVENT_UPDATE_PROGRESS, &progress);
+        },
+    )
+    .await;
+
+    let staged_exe_path = match download_res {
+        Ok(path) => path,
+        Err(AppError::Cancelled) => {
+            let _ = app.emit(
+                EVENT_UPDATE_PROGRESS,
+                &UpdateProgress {
+                    downloaded_bytes: 0,
+                    total_bytes: total_hint,
+                    percent: 0.0,
+                    stage: "cancelled".to_string(),
+                },
+            );
+            return Ok(());
+        }
+        Err(err) => {
+            let _ = app.emit(
+                EVENT_UPDATE_PROGRESS,
+                &UpdateProgress {
+                    downloaded_bytes: 0,
+                    total_bytes: total_hint,
+                    percent: 0.0,
+                    stage: "error".to_string(),
+                },
+            );
+            return Err(err.to_string());
+        }
+    };
+
+    let old_exe_path =
+        std::env::current_exe().map_err(|err| format!("无法获取当前主程序路径: {err}"))?;
+    let normalized_staged = PathBuf::from(strip_windows_verbatim_prefix(&staged_exe_path));
+    let normalized_old = PathBuf::from(strip_windows_verbatim_prefix(&old_exe_path));
+    let old_pid = std::process::id();
+    let script_path = updater::write_apply_update_script(
+        &state.app_root,
+        old_pid,
+        &normalized_staged,
+        &normalized_old,
+    )
+    .map_err(|err| err.to_string())?;
+
+    if let Ok(mut guard) = state.pending_update_script.lock() {
+        *guard = Some(script_path);
+    }
+
+    // Delegates force_exiting guard, 4-workload check, window restore, modal emit, or exit.
+    request_true_exit(&app, "update");
     Ok(())
+}
+
+#[tauri::command]
+pub fn cancel_update_download(state: State<'_, AppState>) -> Result<(), String> {
+    if let Ok(guard) = state.update_download_cancel.lock() {
+        if let Some(token) = guard.as_ref() {
+            token.cancel();
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn confirm_app_exit(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    reason: Option<String>,
+) -> Result<(), String> {
+    let resolved_reason = reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("exit");
+    execute_graceful_exit(&app, resolved_reason);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn confirm_exit_cancel_uploads(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    confirm_app_exit(app, state, Some("exit".to_string())).await
 }
 
 #[cfg(test)]
@@ -1967,7 +2782,7 @@ mod tests {
 
     #[test]
     fn payload_structs_serialize_with_exact_ipc_schema() {
-        let root = PathBuf::from("/tmp/pubgautorec-test");
+        let root = std::env::temp_dir().join("pubgautorec-test");
         let bootstrap = BootstrapState {
             app_display_version: APP_DISPLAY_VERSION.to_string(),
             app_semver: APP_SEMVER.to_string(),
@@ -1992,11 +2807,23 @@ mod tests {
             obs_state: ObsConnectionState::Recording {
                 started_at_utc_ms: 1_798_460_130_000,
             },
+            pubg_running: true,
+            rough_cut_jobs: vec![],
+            pubg_replay_check: PubgReplayCheckResult {
+                status: PubgReplayCheckStatus::Enabled,
+                ini_path: root
+                    .join("GameUserSettings.ini")
+                    .to_string_lossy()
+                    .into_owned(),
+                was_readonly_restored: false,
+                message: "已开启".to_string(),
+            },
+            available_update: None,
         };
 
         let bs_val = serde_json::to_value(&bootstrap).unwrap();
-        assert_eq!(bs_val["app_display_version"], "alpha0.2");
-        assert_eq!(bs_val["app_semver"], "0.2.0-alpha.2");
+        assert_eq!(bs_val["app_display_version"], "alpha0.3");
+        assert_eq!(bs_val["app_semver"], "0.3.0-alpha.3");
         assert_eq!(bs_val["config"]["plugins"]["ephemeral_auth_on_exit"], false);
         assert!(bs_val["config"]["plugins"]["last_plugin_id"].is_null());
         assert_eq!(
@@ -2004,9 +2831,18 @@ mod tests {
             root.join("plugins").to_string_lossy().as_ref()
         );
         assert_eq!(bs_val["obs_state"]["state"], "recording");
-        assert_eq!(bs_val["obs_state"]["started_at_utc_ms"], 1_798_460_130_000_i64);
+        assert_eq!(
+            bs_val["obs_state"]["started_at_utc_ms"],
+            1_798_460_130_000_i64
+        );
+        assert_eq!(bs_val["pubg_running"], true);
+        assert_eq!(bs_val["pubg_replay_check"]["status"], "enabled");
+        assert!(bs_val["available_update"].is_null());
         assert_eq!(bs_val["storage_stats"]["clips_bytes"], 2048);
         assert_eq!(bs_val["warnings"][0], "fallback warning");
+
+        let pubg_evt = PubgStatusPayload { running: true };
+        assert_eq!(serde_json::to_value(&pubg_evt).unwrap()["running"], true);
 
         let req = ExportRequest {
             label: "Erangel_4K".to_string(),
@@ -2016,10 +2852,18 @@ mod tests {
                 trim_start_sec: 12.5,
                 trim_end_sec: 48.0,
             }],
+            audio_mode: Some(ExportAudioMode::ExcludeMic),
         };
         let req_json = serde_json::to_string(&req).unwrap();
         let req_back: ExportRequest = serde_json::from_str(&req_json).unwrap();
         assert_eq!(req_back, req);
+
+        // Legacy ExportRequest without audio_mode still deserializes with audio_mode = None
+        let legacy_req: ExportRequest = serde_json::from_str(
+            r#"{"label":"Erangel","segments":[{"match_folder":"m1","clip_id":"clip_01","trim_start_sec":0.0,"trim_end_sec":10.0}]}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_req.audio_mode, None);
 
         let started = ExportStarted {
             job_id: "job-123".to_string(),
@@ -2148,9 +2992,22 @@ mod tests {
         assert_eq!(auth_val["account_name"], "user@dav");
         assert_eq!(auth_val["message"], "已连接");
 
-        let close_evt = CloseConfirmNeededPayload { active_count: 2 };
+        let close_evt = CloseConfirmNeededPayload::from_snapshot(
+            &ActiveWorkloadsSnapshot {
+                active_uploads: 2,
+                is_recording: true,
+                active_rough_cuts: false,
+                active_export: true,
+            },
+            "update",
+        );
         let close_val = serde_json::to_value(&close_evt).unwrap();
-        assert_eq!(close_val["active_count"], 2);
+        assert_eq!(close_val["active_count"], 4);
+        assert_eq!(close_val["active_uploads"], 2);
+        assert_eq!(close_val["is_recording"], true);
+        assert_eq!(close_val["active_rough_cuts"], false);
+        assert_eq!(close_val["active_export"], true);
+        assert_eq!(close_val["reason"], "update");
     }
 
     #[test]
@@ -2310,13 +3167,18 @@ mod tests {
                     trim_end_sec: 18.0,
                 },
             ],
+            audio_mode: None,
         };
         let single_out = tmp
             .path()
             .join("exports")
             .join("PUBGAutoRec_2026-12-28_Erangel_4K.mp4");
-        let single_meta = derive_export_meta(&clips_dir, &single_req, &single_out, 1_798_461_000_000);
-        assert_eq!(single_meta.file_name, "PUBGAutoRec_2026-12-28_Erangel_4K.mp4");
+        let single_meta =
+            derive_export_meta(&clips_dir, &single_req, &single_out, 1_798_461_000_000);
+        assert_eq!(
+            single_meta.file_name,
+            "PUBGAutoRec_2026-12-28_Erangel_4K.mp4"
+        );
         assert_eq!(single_meta.map_name.as_deref(), Some("Erangel"));
         assert_eq!(single_meta.kills, Some(4));
         assert_eq!(single_meta.rank, Some(3));
@@ -2340,6 +3202,7 @@ mod tests {
                     trim_end_sec: 12.0,
                 },
             ],
+            audio_mode: Some(ExportAudioMode::All),
         };
         let montage_out = tmp
             .path()
@@ -2387,17 +3250,37 @@ mod tests {
         let data_dir = plugins_dir.join("webdav").join("data");
         let secrets_dir = data_dir.join("secrets");
         fs::create_dir_all(&secrets_dir).unwrap();
-        fs::write(data_dir.join("settings.json"), b"{\"base_url\":\"https://dav\"}").unwrap();
-        fs::write(secrets_dir.join("credential.json"), b"{\"password\":\"secret\"}").unwrap();
+        fs::write(
+            data_dir.join("settings.json"),
+            b"{\"base_url\":\"https://dav\"}",
+        )
+        .unwrap();
+        fs::write(
+            secrets_dir.join("credential.json"),
+            b"{\"password\":\"secret\"}",
+        )
+        .unwrap();
 
         // No-op when staying false or already true
-        assert!(!maybe_wipe_secrets_on_ephemeral_transition(false, false, &plugins_dir));
+        assert!(!maybe_wipe_secrets_on_ephemeral_transition(
+            false,
+            false,
+            &plugins_dir
+        ));
         assert!(secrets_dir.exists());
-        assert!(!maybe_wipe_secrets_on_ephemeral_transition(true, true, &plugins_dir));
+        assert!(!maybe_wipe_secrets_on_ephemeral_transition(
+            true,
+            true,
+            &plugins_dir
+        ));
         assert!(secrets_dir.exists());
 
         // Transition false -> true wipes secrets while preserving settings.json
-        assert!(maybe_wipe_secrets_on_ephemeral_transition(false, true, &plugins_dir));
+        assert!(maybe_wipe_secrets_on_ephemeral_transition(
+            false,
+            true,
+            &plugins_dir
+        ));
         assert!(!secrets_dir.exists());
         assert!(data_dir.join("settings.json").is_file());
     }
@@ -2413,8 +3296,7 @@ mod tests {
         let outside_file = outside_tmp.path().join("secret.mp4");
         fs::write(&outside_file, b"outside").unwrap();
 
-        let (resolved, size) =
-            resolve_upload_file(exported_mp4.to_str().unwrap(), &paths).unwrap();
+        let (resolved, size) = resolve_upload_file(exported_mp4.to_str().unwrap(), &paths).unwrap();
         assert_eq!(resolved, fs::canonicalize(&exported_mp4).unwrap());
         assert_eq!(size, 10);
 
@@ -2506,12 +3388,9 @@ mod tests {
         fs::write(&outside_file, b"outside").unwrap();
 
         // Valid exported file inside managed export_dir
-        let resolved = resolve_open_target(
-            "reveal_file",
-            Some(exported_mp4.to_str().unwrap()),
-            &paths,
-        )
-        .unwrap();
+        let resolved =
+            resolve_open_target("reveal_file", Some(exported_mp4.to_str().unwrap()), &paths)
+                .unwrap();
         assert_eq!(
             resolved,
             OpenTarget::RevealFile(fs::canonicalize(&exported_mp4).unwrap())
@@ -2530,13 +3409,17 @@ mod tests {
 
         // Nonexistent file inside managed dir rejected
         let missing = paths.export_dir.join("does_not_exist.mp4");
-        assert!(resolve_open_target("reveal_file", Some(missing.to_str().unwrap()), &paths).is_err());
+        assert!(
+            resolve_open_target("reveal_file", Some(missing.to_str().unwrap()), &paths).is_err()
+        );
 
         // Directory target rejected (must be a file)
-        assert!(
-            resolve_open_target("reveal_file", Some(paths.export_dir.to_str().unwrap()), &paths)
-                .is_err()
-        );
+        assert!(resolve_open_target(
+            "reveal_file",
+            Some(paths.export_dir.to_str().unwrap()),
+            &paths
+        )
+        .is_err());
 
         // Existing file OUTSIDE managed directories rejected
         assert!(
@@ -2721,7 +3604,11 @@ time.sleep(30)
             .expect("stubborn upload plugin should emit initial progress");
 
         assert_eq!(host.active_process_count(), 1);
-        assert!(secrets.session_dir().join("stubborn-upload").join("credential.json").is_file());
+        assert!(secrets
+            .session_dir()
+            .join("stubborn-upload")
+            .join("credential.json")
+            .is_file());
 
         // Trigger force-exit cancel + wait_and_terminate_before_exit with short graceful wait
         // (smaller than PluginHost's 2s CANCEL_GRACE_PERIOD) to exercise terminate_all_active + settle.
@@ -2735,10 +3622,16 @@ time.sleep(30)
         )
         .await;
 
-        assert!(terminated >= 1, "expected stubborn process to be force-terminated");
+        assert!(
+            terminated >= 1,
+            "expected stubborn process to be force-terminated"
+        );
         assert_eq!(host.active_process_count(), 0);
         assert_eq!(upload_jobs.active_count(), 0);
-        assert!(!secrets.session_dir().exists(), "ephemeral session dir must be removed");
+        assert!(
+            !secrets.session_dir().exists(),
+            "ephemeral session dir must be removed"
+        );
 
         let res = tokio::time::timeout(Duration::from_secs(2), upload_handle)
             .await
@@ -2803,7 +3696,11 @@ time.sleep(30)
         // Simulates RunEvent::Exit when closing window during QR login (0 active uploads)
         assert_eq!(upload_jobs.active_count(), 0);
         assert_eq!(host.active_process_count(), 1);
-        assert!(secrets.session_dir().join("stubborn-qr").join("credential.json").is_file());
+        assert!(secrets
+            .session_dir()
+            .join("stubborn-qr")
+            .join("credential.json")
+            .is_file());
 
         let (cancelled_uploads, cancelled_auth, terminated_procs) =
             shutdown_plugins_and_cleanup_secrets(&upload_jobs, &auth_sessions, &host);
@@ -2813,12 +3710,228 @@ time.sleep(30)
         assert_eq!(terminated_procs, 1);
         assert!(auth_token.is_cancelled());
         assert_eq!(host.active_process_count(), 0);
-        assert!(!secrets.session_dir().exists(), "ephemeral session dir must be removed on exit");
+        assert!(
+            !secrets.session_dir().exists(),
+            "ephemeral session dir must be removed on exit"
+        );
 
         let res = tokio::time::timeout(Duration::from_secs(2), login_handle)
             .await
             .expect("QR login task should finish promptly after RunEvent::Exit termination")
             .unwrap();
         assert!(matches!(res, Err(AppError::Cancelled)));
+    }
+
+    #[test]
+    fn close_action_decision_respects_tray_mode_force_exit_and_all_four_workloads() {
+        assert_eq!(
+            decide_window_close_action(true, false, false),
+            WindowCloseAction::HideToTray
+        );
+        assert_eq!(
+            decide_window_close_action(true, false, true),
+            WindowCloseAction::HideToTray
+        );
+        assert_eq!(
+            decide_window_close_action(false, false, true),
+            WindowCloseAction::PromptActiveWorkloads
+        );
+        assert_eq!(
+            decide_window_close_action(false, false, false),
+            WindowCloseAction::ExitImmediately
+        );
+        assert_eq!(
+            decide_window_close_action(true, true, true),
+            WindowCloseAction::AllowClose
+        );
+        assert_eq!(
+            decide_window_close_action(false, true, true),
+            WindowCloseAction::AllowClose
+        );
+
+        let idle = ActiveWorkloadsSnapshot::default();
+        assert!(!idle.any_active());
+        assert_eq!(idle.total_active_count(), 0);
+
+        let recording_snap = ActiveWorkloadsSnapshot {
+            active_uploads: 0,
+            is_recording: true,
+            active_rough_cuts: false,
+            active_export: false,
+        };
+        assert!(recording_snap.any_active());
+        assert_eq!(recording_snap.total_active_count(), 1);
+
+        let uploads_snap = ActiveWorkloadsSnapshot {
+            active_uploads: 2,
+            is_recording: false,
+            active_rough_cuts: false,
+            active_export: false,
+        };
+        assert!(uploads_snap.any_active());
+        assert_eq!(uploads_snap.total_active_count(), 2);
+
+        let rough_cut_snap = ActiveWorkloadsSnapshot {
+            active_uploads: 0,
+            is_recording: false,
+            active_rough_cuts: true,
+            active_export: false,
+        };
+        assert!(rough_cut_snap.any_active());
+        assert_eq!(rough_cut_snap.total_active_count(), 1);
+
+        let export_snap = ActiveWorkloadsSnapshot {
+            active_uploads: 0,
+            is_recording: false,
+            active_rough_cuts: false,
+            active_export: true,
+        };
+        assert!(export_snap.any_active());
+        assert_eq!(export_snap.total_active_count(), 1);
+
+        let payload = CloseConfirmNeededPayload::from_snapshot(&recording_snap, "exit");
+        assert_eq!(payload.active_count, 1);
+        assert_eq!(payload.active_uploads, 0);
+        assert!(payload.is_recording);
+        assert!(!payload.active_rough_cuts);
+        assert!(!payload.active_export);
+        assert_eq!(payload.reason, "exit");
+    }
+
+    #[test]
+    fn external_obs_never_restarted_or_terminated_by_managed_lifecycle() {
+        // Review Focus #5: when managed_obs_pid is None/0 OR collection != "PUBGAutoRec",
+        // should_manage_obs_lifecycle(...) returns false.
+        assert!(should_manage_obs_lifecycle(
+            Some(1234),
+            Some(OBS_SCENE_COLLECTION_NAME)
+        ));
+        assert!(!should_manage_obs_lifecycle(
+            None,
+            Some(OBS_SCENE_COLLECTION_NAME)
+        ));
+        assert!(!should_manage_obs_lifecycle(
+            Some(0),
+            Some(OBS_SCENE_COLLECTION_NAME)
+        ));
+        assert!(!should_manage_obs_lifecycle(
+            Some(1234),
+            Some("MyCustomStreamScene")
+        ));
+        assert!(!should_manage_obs_lifecycle(Some(1234), None));
+        assert!(!should_manage_obs_lifecycle(None, None));
+    }
+
+    #[test]
+    fn export_job_registry_tracks_active_count_and_cancel_all() {
+        let registry = ExportJobRegistry::new();
+        assert_eq!(registry.active_count(), 0);
+        assert_eq!(registry.cancel_all(), 0);
+
+        let tok_a = registry.register("exp-a".to_string());
+        let tok_b = registry.register("exp-b".to_string());
+        assert_eq!(registry.active_count(), 2);
+        assert!(!tok_a.is_cancelled());
+        assert!(!tok_b.is_cancelled());
+
+        assert_eq!(registry.cancel_all(), 2);
+        assert!(tok_a.is_cancelled());
+        assert!(tok_b.is_cancelled());
+
+        registry.remove("exp-a");
+        assert_eq!(registry.active_count(), 1);
+        registry.remove("exp-b");
+        assert_eq!(registry.active_count(), 0);
+    }
+
+    #[test]
+    fn lookup_manifest_audio_tracks_reads_persisted_counts_cross_platform() {
+        let tmp = TempDirGuard::new("pubg_manifest_audio");
+        let clips_dir = tmp.path().join("clips");
+        let folder = "2026-12-28_20-15-30_Erangel_4K_#1";
+        fs::create_dir_all(clips_dir.join(folder)).unwrap();
+
+        let manifest = MatchManifest {
+            schema_version: 1,
+            match_id: "m-audio".to_string(),
+            folder_name: folder.to_string(),
+            started_at_ms: 1_798_460_130_000,
+            map_raw: "Baltic_Main".to_string(),
+            map_name: "Erangel".to_string(),
+            mode: "squad".to_string(),
+            player_name: "Tester".to_string(),
+            kills: 4,
+            rank: Some(1),
+            match_duration_sec: 1200.0,
+            clips: vec![library::MatchClip {
+                id: "clip_01".to_string(),
+                file: "clip_01.mp4".to_string(),
+                match_start_sec: 0.0,
+                match_end_sec: 30.0,
+                duration_sec: 30.0,
+                trim_start_sec: 2.0,
+                trim_end_sec: 28.0,
+                selected: true,
+                favorite: false,
+                events: vec![],
+                audio_track_count: 4,
+                audio_track_labels: vec![
+                    "full_mix".to_string(),
+                    "desktop_only".to_string(),
+                    "mic_only".to_string(),
+                    "game_only".to_string(),
+                ],
+            }],
+        };
+        library::write_match_manifest(&clips_dir.join(folder), &manifest).unwrap();
+
+        let counts = lookup_manifest_audio_tracks(
+            &clips_dir,
+            &[
+                (folder.to_string(), "clip_01".to_string(), 2.0, 28.0),
+                (folder.to_string(), "clip_missing".to_string(), 0.0, 10.0),
+            ],
+        );
+        assert_eq!(counts, vec![Some(4), None]);
+    }
+
+    #[test]
+    fn plan_apply_update_cmd_uses_app_root_cwd_and_relative_updates_script() {
+        let app_root = std::env::temp_dir().join("网吧 录屏 (1) & 100%");
+        let script = app_root.join("updates").join("apply_update.cmd");
+
+        let (cwd, arg) = plan_apply_update_cmd(&script);
+        assert_eq!(cwd, Some(app_root));
+        assert_eq!(
+            arg,
+            Path::new("updates")
+                .join("apply_update.cmd")
+                .into_os_string()
+        );
+
+        // Unsafe parent folder name falls back to parent CWD + bare safe filename
+        let weird_parent = std::env::temp_dir().join("dir with space & (1)");
+        let weird_script = weird_parent.join("apply_update.cmd");
+        let (cwd2, arg2) = plan_apply_update_cmd(&weird_script);
+        assert_eq!(cwd2, Some(weird_parent));
+        assert_eq!(arg2, std::ffi::OsString::from("apply_update.cmd"));
+    }
+
+    #[test]
+    fn try_register_export_job_rejects_atomically_when_force_exiting() {
+        let export_jobs = ExportJobRegistry::new();
+        let force_exiting = AtomicBool::new(false);
+
+        let tok = try_register_export_job(&export_jobs, &force_exiting, "exp-1".to_string())
+            .expect("export registration succeeds when not exiting");
+        assert!(!tok.is_cancelled());
+        assert_eq!(export_jobs.active_count(), 1);
+
+        force_exiting.store(true, Ordering::SeqCst);
+        let err =
+            try_register_export_job(&export_jobs, &force_exiting, "exp-2".to_string()).unwrap_err();
+        assert!(err.contains("退出"));
+        assert!(!export_jobs.contains("exp-2"));
+        assert_eq!(export_jobs.active_count(), 1);
     }
 }
