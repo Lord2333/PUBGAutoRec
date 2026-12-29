@@ -42,6 +42,11 @@ const mockIpc = vi.hoisted(() => ({
   downloadAndApplyUpdate: vi.fn(),
   cancelUpdateDownload: vi.fn(),
   confirmAppExit: vi.fn(),
+  getGpuDiagnostics: vi.fn(),
+  setObsGpuPreference: vi.fn(),
+  getDiagnosticSummary: vi.fn(),
+  exportDiagnosticZip: vi.fn(),
+  pickSaveZipPath: vi.fn(),
 }));
 
 vi.mock('@/lib/ipc', async (importOriginal) => {
@@ -345,11 +350,11 @@ beforeEach(() => {
   mockIpc.retryRoughCut.mockResolvedValue(undefined);
   mockIpc.dismissRoughCutJob.mockResolvedValue(undefined);
   mockIpc.checkForUpdates.mockResolvedValue({
-    current_version: '0.3.0-alpha.3',
+    current_version: '0.4.0-alpha.4',
     has_update: false,
     can_auto_apply: false,
-    latest_tag: 'alpha0.3',
-    latest_version: '0.3.0-alpha.3',
+    latest_tag: 'alpha0.4',
+    latest_version: '0.4.0-alpha.4',
     prerelease: true,
     published_at: null,
     notes: '',
@@ -362,12 +367,59 @@ beforeEach(() => {
   mockIpc.downloadAndApplyUpdate.mockResolvedValue(undefined);
   mockIpc.cancelUpdateDownload.mockResolvedValue(undefined);
   mockIpc.confirmAppExit.mockResolvedValue(undefined);
+  mockIpc.getGpuDiagnostics.mockResolvedValue({
+    adapters: [],
+    is_hybrid_laptop: false,
+    selected_encoder: 'jim_nvenc',
+    selected_encoder_id: 'jim_nvenc',
+    encoder_probes: [],
+    obs_gpu_preference: 'not_set',
+    obs_actual_d3d11_adapter: null,
+    nvenc_cuda_fallback: false,
+    obs_running_on_igpu: false,
+    is_managed_portable_obs: true,
+    restart_pending: false,
+    warning_message: null,
+  });
+  mockIpc.setObsGpuPreference.mockImplementation(
+    async (mode: 'high_performance' | 'remove') => ({
+      adapters: [],
+      is_hybrid_laptop: true,
+      selected_encoder: 'jim_nvenc',
+      selected_encoder_id: 'jim_nvenc',
+      encoder_probes: [],
+      obs_gpu_preference: mode === 'high_performance' ? 'high_performance' : 'not_set',
+      obs_actual_d3d11_adapter: null,
+      nvenc_cuda_fallback: false,
+      obs_running_on_igpu: false,
+      is_managed_portable_obs: true,
+      restart_pending: true,
+      warning_message: null,
+    }),
+  );
+  mockIpc.getDiagnosticSummary.mockResolvedValue({
+    segment_count: 0,
+    total_recorded_sec: 0,
+    rough_cut_matches: 0,
+    rough_cut_clips: 0,
+    export_count: 0,
+    anomaly_count: 0,
+    anomalies: [],
+    obs_logs_available: true,
+  });
+  mockIpc.exportDiagnosticZip.mockResolvedValue({
+    zip_path: 'D:\\PUBGAutoRec\\logs\\PUBGAutoRec-diag-20261229-120000.zip',
+    size_bytes: 16384,
+    included_files: ['agent.md', 'summary.json'],
+    anomaly_count: 0,
+  });
+  mockIpc.pickSaveZipPath.mockResolvedValue(null);
 
   useAppStore.setState({
     ...structuredClone(INITIAL_STORE_STATE),
     initialized: true,
-    appDisplayVersion: 'alpha0.3',
-    appSemver: '0.3.0-alpha.3',
+    appDisplayVersion: 'alpha0.4',
+    appSemver: '0.4.0-alpha.4',
     config: defaultConfig,
     paths: defaultPaths,
     matches: [],
@@ -396,8 +448,8 @@ describe('SettingsModal', () => {
 
     render(<SettingsModal isOpen={true} onClose={onClose} />);
 
-    // Version badge in footer matches alpha0.3 (0.3.0-alpha.3)
-    expect(screen.getByText('PUBGAutoRec alpha0.3 (0.3.0-alpha.3)')).toBeInTheDocument();
+    // Version badge in footer matches alpha0.4 (0.4.0-alpha.4)
+    expect(screen.getByText('PUBGAutoRec alpha0.4 (0.4.0-alpha.4)')).toBeInTheDocument();
 
     // Switch to 自定义水印 tab
     await user.click(screen.getByRole('tab', { name: /自定义水印/ }));
@@ -715,7 +767,7 @@ describe('SettingsModal', () => {
     await user.click(screen.getByRole('tab', { name: /上传插件/ }));
 
     expect(screen.getByText(/尚未检测到上传插件/)).toBeInTheDocument();
-    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.3-win-x64\.zip/)).toBeInTheDocument();
+    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.4-win-x64\.zip/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /打开 \.\/plugins\/ 目录/ })).toBeInTheDocument();
   });
 
@@ -945,17 +997,17 @@ describe('SettingsModal', () => {
         message: '检测到 PUBG 正在运行且回放录制已关闭',
       },
       availableUpdate: {
-        current_version: '0.3.0-alpha.3',
+        current_version: '0.4.0-alpha.4',
         has_update: true,
         can_auto_apply: true,
-        latest_tag: 'alpha0.4',
-        latest_version: '0.4.0-alpha.4',
+        latest_tag: 'alpha0.5',
+        latest_version: '0.5.0-alpha.5',
         prerelease: true,
         published_at: '2026-12-30T08:00:00Z',
         notes: '修复多声卡识别并优化粗剪队列',
-        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.5',
         download_url:
-          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.5/PUBGAutoRec-alpha0.5-win-x64.exe',
         sha256: 'a'.repeat(64),
         size_bytes: 7_340_032,
         source_used: 'github',
@@ -973,9 +1025,10 @@ describe('SettingsModal', () => {
       expect(mockIpc.listObsAudioDevices).toHaveBeenCalledTimes(1);
     });
 
-    // 3-way CaptureMode selector
+    // 4-way CaptureMode selector
     expect(screen.getByRole('button', { name: /游戏窗口/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /全屏游戏/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /窗口捕获 \(WGC 无注入\)/ })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /显示器捕获/ })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /全屏游戏/ }));
 
@@ -1026,7 +1079,7 @@ describe('SettingsModal', () => {
 
     // Switch to 关于 tab
     await user.click(screen.getByRole('tab', { name: /关于/ }));
-    expect(screen.getByText('alpha0.3 (0.3.0-alpha.3)')).toBeInTheDocument();
+    expect(screen.getByText('alpha0.4 (0.4.0-alpha.4)')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /检查更新/ })).toBeInTheDocument();
 
     // GitHub repo link opens externally
@@ -1039,13 +1092,13 @@ describe('SettingsModal', () => {
 
     // Update card details & actions
     const updateCard = screen.getByTestId('about-update-card');
-    expect(within(updateCard).getByText('alpha0.4')).toBeInTheDocument();
+    expect(within(updateCard).getByText('alpha0.5')).toBeInTheDocument();
     expect(within(updateCard).getByText(/7\.0 MB/)).toBeInTheDocument();
     expect(within(updateCard).getByText(/修复多声卡识别并优化粗剪队列/)).toBeInTheDocument();
 
     await user.click(within(updateCard).getByRole('button', { name: /浏览器打开 Release 页/ }));
     expect(mockIpc.openExternalUrl).toHaveBeenCalledWith(
-      'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+      'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.5',
     );
 
     const applyBtn = within(updateCard).getByRole('button', { name: /一键更新并重启/ });
@@ -1075,7 +1128,7 @@ describe('SettingsModal', () => {
       expect(mockIpc.cancelUpdateDownload).toHaveBeenCalledTimes(1);
     });
 
-    // Click 保存设置 and verify all alpha0.3 fields are saved cleanly
+    // Click 保存设置 and verify all alpha0.4 fields are saved cleanly
     await user.click(screen.getByRole('button', { name: /保存设置/ }));
     await waitFor(() => {
       expect(onClose).toHaveBeenCalledTimes(1);
@@ -1105,11 +1158,11 @@ describe('SettingsModal', () => {
     mockIpc.checkForUpdates.mockImplementation(async () => {
       callOrder.push('checkForUpdates');
       return {
-        current_version: '0.3.0-alpha.3',
+        current_version: '0.4.0-alpha.4',
         has_update: false,
         can_auto_apply: false,
-        latest_tag: 'alpha0.3',
-        latest_version: '0.3.0-alpha.3',
+        latest_tag: 'alpha0.4',
+        latest_version: '0.4.0-alpha.4',
         prerelease: true,
         published_at: null,
         notes: '',
@@ -1179,17 +1232,17 @@ describe('SettingsModal', () => {
 
     useAppStore.setState({
       availableUpdate: {
-        current_version: '0.3.0-alpha.3',
+        current_version: '0.4.0-alpha.4',
         has_update: true,
         can_auto_apply: true,
-        latest_tag: 'alpha0.4',
-        latest_version: '0.4.0-alpha.4',
+        latest_tag: 'alpha0.5',
+        latest_version: '0.5.0-alpha.5',
         prerelease: true,
         published_at: '2026-12-30T08:00:00Z',
         notes: 'Update from startup check',
-        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.5',
         download_url:
-          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.5/PUBGAutoRec-alpha0.5-win-x64.exe',
         sha256: 'b'.repeat(64),
         size_bytes: 6_815_744,
         source_used: 'github',
@@ -1219,17 +1272,17 @@ describe('SettingsModal', () => {
 
     useAppStore.setState({
       availableUpdate: {
-        current_version: '0.3.0-alpha.3',
+        current_version: '0.4.0-alpha.4',
         has_update: true,
         can_auto_apply: true,
-        latest_tag: 'alpha0.4',
-        latest_version: '0.4.0-alpha.4',
+        latest_tag: 'alpha0.5',
+        latest_version: '0.5.0-alpha.5',
         prerelease: true,
         published_at: '2026-12-30T08:00:00Z',
         notes: 'Notes',
-        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+        release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.5',
         download_url:
-          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+          'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.5/PUBGAutoRec-alpha0.5-win-x64.exe',
         sha256: 'c'.repeat(64),
         size_bytes: 6_815_744,
         source_used: 'github',

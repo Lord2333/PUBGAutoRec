@@ -1,17 +1,20 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { openUrl } from '@tauri-apps/plugin-opener';
 import type {
   AppConfig,
   BootstrapState,
   CloseConfirmNeededEvent,
+  DiagnosticExportResult,
+  DiagnosticSummaryPreview,
   ExportedVideoInfo,
   ExportFinishedEvent,
   ExportMetaRecord,
   ExportProgressEvent,
   ExportRequest,
   ExportStarted,
+  GpuDiagnostics,
   LoadedConfig,
   ManualMarkEvent,
   MatchManifest,
@@ -51,6 +54,7 @@ export interface SubscribeEventHandlers {
   onUpdateAvailable?: (result: UpdateCheckResult) => void;
   onUpdateProgress?: (progress: UpdateProgressEvent) => void;
   onPubgReplayAlert?: (result: PubgReplayCheckResult) => void;
+  onGpuDiagnosticsUpdated?: (diag: GpuDiagnostics) => void;
 }
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -303,8 +307,8 @@ export function renderUploadTemplate(
 
 function createBrowserFallbackBootstrap(): BootstrapState {
   return {
-    app_display_version: 'alpha0.3',
-    app_semver: '0.3.0-alpha.3',
+    app_display_version: 'alpha0.4',
+    app_semver: '0.4.0-alpha.4',
     config: structuredClone(DEFAULT_APP_CONFIG),
     paths: {
       app_root: '.',
@@ -324,6 +328,8 @@ function createBrowserFallbackBootstrap(): BootstrapState {
     rough_cut_jobs: [],
     pubg_replay_check: null,
     available_update: null,
+    gpu_diagnostics: null,
+    diagnostic_summary: null,
   };
 }
 
@@ -517,7 +523,7 @@ export const ipc = {
   async checkForUpdates(): Promise<UpdateCheckResult> {
     if (!isTauriRuntime()) {
       return {
-        current_version: '0.3.0-alpha.3',
+        current_version: '0.4.0-alpha.4',
         has_update: false,
         can_auto_apply: false,
         latest_tag: null,
@@ -555,6 +561,85 @@ export const ipc = {
     }
     return invoke<void>('confirm_app_exit', {
       reason: reason ?? null,
+    });
+  },
+
+  async getGpuDiagnostics(): Promise<GpuDiagnostics> {
+    if (!isTauriRuntime()) {
+      return {
+        adapters: [],
+        is_hybrid_laptop: false,
+        selected_encoder: 'obs_x264',
+        selected_encoder_id: 'obs_x264',
+        encoder_probes: [],
+        obs_gpu_preference: 'not_set',
+        obs_actual_d3d11_adapter: null,
+        nvenc_cuda_fallback: false,
+        obs_running_on_igpu: false,
+        is_managed_portable_obs: false,
+        restart_pending: false,
+        warning_message: null,
+      };
+    }
+    return invoke<GpuDiagnostics>('get_gpu_diagnostics');
+  },
+
+  async setObsGpuPreference(
+    mode: 'high_performance' | 'remove',
+  ): Promise<GpuDiagnostics> {
+    if (!isTauriRuntime()) {
+      return {
+        adapters: [],
+        is_hybrid_laptop: false,
+        selected_encoder: 'obs_x264',
+        selected_encoder_id: 'obs_x264',
+        encoder_probes: [],
+        obs_gpu_preference:
+          mode === 'high_performance' ? 'high_performance' : 'not_set',
+        obs_actual_d3d11_adapter: null,
+        nvenc_cuda_fallback: false,
+        obs_running_on_igpu: false,
+        is_managed_portable_obs: false,
+        restart_pending: false,
+        warning_message: null,
+      };
+    }
+    return invoke<GpuDiagnostics>('set_obs_gpu_preference', { mode });
+  },
+
+  async getDiagnosticSummary(): Promise<DiagnosticSummaryPreview> {
+    if (!isTauriRuntime()) {
+      return {
+        segment_count: 0,
+        total_recorded_sec: 0,
+        rough_cut_matches: 0,
+        rough_cut_clips: 0,
+        export_count: 0,
+        anomaly_count: 0,
+        anomalies: [],
+        obs_logs_available: false,
+      };
+    }
+    return invoke<DiagnosticSummaryPreview>('get_diagnostic_summary');
+  },
+
+  async exportDiagnosticZip(
+    targetPath: string | null,
+    includeObsLogs: boolean,
+    revealAfterExport: boolean,
+  ): Promise<DiagnosticExportResult> {
+    if (!isTauriRuntime()) {
+      return {
+        zip_path: targetPath ?? './logs/PUBGAutoRec-diag-preview.zip',
+        size_bytes: 0,
+        included_files: [],
+        anomaly_count: 0,
+      };
+    }
+    return invoke<DiagnosticExportResult>('export_diagnostic_zip', {
+      targetPath,
+      includeObsLogs,
+      revealAfterExport,
     });
   },
 
@@ -605,6 +690,24 @@ export const ipc = {
       return result[0] ?? null;
     }
     return typeof result === 'string' ? result : null;
+  },
+
+  async pickSaveZipPath(defaultFileName: string): Promise<string | null> {
+    if (!isTauriRuntime()) {
+      return null;
+    }
+    const result = await saveDialog({
+      defaultPath: defaultFileName,
+      filters: [
+        {
+          name: 'ZIP 诊断包',
+          extensions: ['zip'],
+        },
+      ],
+    });
+    return typeof result === 'string' && result.trim().length > 0
+      ? result
+      : null;
   },
 
   async subscribeEvents(
@@ -767,6 +870,15 @@ export const ipc = {
       const cb = handlers.onPubgReplayAlert;
       unlisteners.push(
         await listen<PubgReplayCheckResult>('pubg-replay-alert', (event) => {
+          cb(event.payload);
+        }),
+      );
+    }
+
+    if (handlers.onGpuDiagnosticsUpdated) {
+      const cb = handlers.onGpuDiagnosticsUpdated;
+      unlisteners.push(
+        await listen<GpuDiagnostics>('gpu-diagnostics-updated', (event) => {
           cb(event.payload);
         }),
       );

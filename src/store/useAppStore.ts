@@ -3,6 +3,8 @@ import { ipc } from '@/lib/ipc';
 import type {
   AppConfig,
   CloseConfirmNeededEvent,
+  DiagnosticExportResult,
+  DiagnosticSummaryPreview,
   DiscoveredPlugin,
   EventFilter,
   ExportAudioMode,
@@ -13,6 +15,7 @@ import type {
   ExportProgressEvent,
   ExportRequest,
   ExportSegmentInput,
+  GpuDiagnostics,
   LoadedConfig,
   MatchClip,
   MatchManifest,
@@ -318,6 +321,10 @@ export interface AppStoreState {
   updateChecking: boolean;
   obsAudioDevices: ObsAudioDevices;
   exportAudioMode: ExportAudioMode;
+  gpuDiagnostics: GpuDiagnostics | null;
+  diagnosticSummary: DiagnosticSummaryPreview | null;
+  exportingDiagnostic: boolean;
+  updatingGpuPreference: boolean;
   settingsOpen: boolean;
   exportJob: ExportJobState | null;
   toasts: ToastItem[];
@@ -412,6 +419,17 @@ export interface AppStoreState {
   startUpdateDownload: () => Promise<void>;
   cancelUpdateDownload: () => Promise<void>;
   setExportAudioMode: (mode: ExportAudioMode) => void;
+  refreshGpuDiagnostics: () => Promise<GpuDiagnostics | null>;
+  handleGpuDiagnosticsUpdated: (diag: GpuDiagnostics) => void;
+  setObsGpuPreference: (
+    mode: 'high_performance' | 'remove',
+  ) => Promise<GpuDiagnostics | null>;
+  refreshDiagnosticSummary: () => Promise<DiagnosticSummaryPreview | null>;
+  exportDiagnosticZip: (
+    targetPath: string | null,
+    includeObsLogs: boolean,
+    revealAfterExport: boolean,
+  ) => Promise<DiagnosticExportResult | null>;
   refreshPlugins: (silent?: boolean) => Promise<void>;
   checkPluginAuth: (pluginId: string) => Promise<PluginAuthResult | null>;
   loginPlugin: (
@@ -440,8 +458,8 @@ export interface AppStoreState {
 export const INITIAL_STORE_STATE = {
   initialized: false,
   loading: false,
-  appDisplayVersion: 'alpha0.3',
-  appSemver: '0.3.0-alpha.3',
+  appDisplayVersion: 'alpha0.4',
+  appSemver: '0.4.0-alpha.4',
   activeNav: 'library' as NavTab,
   config: null as AppConfig | null,
   paths: null as ResolvedPaths | null,
@@ -472,6 +490,10 @@ export const INITIAL_STORE_STATE = {
   updateChecking: false,
   obsAudioDevices: { desktop: [], mic: [] } as ObsAudioDevices,
   exportAudioMode: 'all' as ExportAudioMode,
+  gpuDiagnostics: null as GpuDiagnostics | null,
+  diagnosticSummary: null as DiagnosticSummaryPreview | null,
+  exportingDiagnostic: false,
+  updatingGpuPreference: false,
   settingsOpen: false,
   exportJob: null as ExportJobState | null,
   toasts: [] as ToastItem[],
@@ -568,8 +590,8 @@ export const useAppStore = create<AppStoreState>((set, get) => {
         set({
           initialized: true,
           loading: false,
-          appDisplayVersion: data.app_display_version || 'alpha0.3',
-          appSemver: data.app_semver || '0.3.0-alpha.3',
+          appDisplayVersion: data.app_display_version || 'alpha0.4',
+          appSemver: data.app_semver || '0.4.0-alpha.4',
           config: data.config,
           paths: data.paths,
           matches: sortedMatches,
@@ -596,6 +618,10 @@ export const useAppStore = create<AppStoreState>((set, get) => {
           updateDownloading: false,
           updateChecking: false,
           exportAudioMode: data.config?.default_export_audio_mode ?? 'all',
+          gpuDiagnostics: data.gpu_diagnostics ?? null,
+          diagnosticSummary: data.diagnostic_summary ?? null,
+          exportingDiagnostic: false,
+          updatingGpuPreference: false,
         });
 
         for (const warning of data.warnings ?? []) {
@@ -1402,7 +1428,17 @@ export const useAppStore = create<AppStoreState>((set, get) => {
     },
 
     handleObsStateChanged: (obsState) => {
+      const prevState = get().obsState.state;
+      const restartPending = Boolean(get().gpuDiagnostics?.restart_pending);
       set({ obsState });
+      if (
+        obsState.state === 'idle' &&
+        (prevState === 'disconnected' ||
+          prevState === 'connecting' ||
+          restartPending)
+      ) {
+        void get().refreshGpuDiagnostics();
+      }
     },
 
     handleExportProgress: (progress) => {
@@ -1649,6 +1685,117 @@ export const useAppStore = create<AppStoreState>((set, get) => {
 
     setExportAudioMode: (mode) => {
       set({ exportAudioMode: mode });
+    },
+
+    refreshGpuDiagnostics: async () => {
+      if (typeof ipc.getGpuDiagnostics !== 'function') {
+        return null;
+      }
+      try {
+        const diag = await ipc.getGpuDiagnostics();
+        if (diag && typeof diag === 'object' && 'selected_encoder' in diag) {
+          set({ gpuDiagnostics: diag });
+          return diag;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+
+    handleGpuDiagnosticsUpdated: (diag) => {
+      if (diag && typeof diag === 'object') {
+        set({ gpuDiagnostics: diag });
+      }
+    },
+
+    setObsGpuPreference: async (mode) => {
+      if (get().updatingGpuPreference) {
+        return get().gpuDiagnostics;
+      }
+      set({ updatingGpuPreference: true });
+      try {
+        const updated = await ipc.setObsGpuPreference(mode);
+        set({
+          gpuDiagnostics: updated,
+          updatingGpuPreference: false,
+        });
+        const message =
+          mode === 'high_performance'
+            ? updated.restart_pending
+              ? '已锁定便携 OBS 使用高性能独显，正在安排重启便携 OBS 生效'
+              : '已锁定便携 OBS 使用高性能独显'
+            : updated.restart_pending
+              ? '已移除便携 OBS 显卡偏好，正在安排重启便携 OBS 生效'
+              : '已移除便携 OBS 显卡偏好';
+        pushToastImpl('success', message);
+        return updated;
+      } catch (err) {
+        set({ updatingGpuPreference: false });
+        pushToastImpl(
+          'error',
+          errorMessage(
+            err,
+            mode === 'high_performance'
+              ? '设置便携 OBS 高性能独显偏好失败'
+              : '移除便携 OBS 显卡偏好失败',
+          ),
+        );
+        return null;
+      }
+    },
+
+    refreshDiagnosticSummary: async () => {
+      if (typeof ipc.getDiagnosticSummary !== 'function') {
+        return null;
+      }
+      try {
+        const summary = await ipc.getDiagnosticSummary();
+        if (
+          summary &&
+          typeof summary === 'object' &&
+          'segment_count' in summary
+        ) {
+          set({ diagnosticSummary: summary });
+          return summary;
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
+
+    exportDiagnosticZip: async (
+      targetPath,
+      includeObsLogs,
+      revealAfterExport,
+    ) => {
+      if (get().exportingDiagnostic) {
+        return null;
+      }
+      set({ exportingDiagnostic: true });
+      try {
+        const result = await ipc.exportDiagnosticZip(
+          targetPath,
+          includeObsLogs,
+          revealAfterExport,
+        );
+        set({ exportingDiagnostic: false });
+        const fileName = fileNameFromPath(result.zip_path);
+        const sizeKb =
+          result.size_bytes > 0
+            ? Math.max(1, Math.round(result.size_bytes / 1024))
+            : 0;
+        pushToastImpl(
+          'success',
+          `诊断包已导出：${fileName || result.zip_path}（${sizeKb} KB）`,
+        );
+        return result;
+      } catch (err) {
+        set({ exportingDiagnostic: false });
+        pushToastImpl('error', errorMessage(err, '导出诊断包失败'));
+        return null;
+      }
     },
 
     refreshPlugins: async (silent = false) => {

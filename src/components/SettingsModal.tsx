@@ -5,8 +5,10 @@ import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  Cpu,
   Download,
   ExternalLink,
+  FileArchive,
   FolderOpen,
   Globe,
   HardDrive,
@@ -41,6 +43,7 @@ import type {
   FieldSchema,
   MirrorPreset,
   ObsAudioDevice,
+  ObsGpuPreference,
   PluginCategory,
   PluginManifest,
   PubgReplayCheckStatus,
@@ -343,6 +346,64 @@ function formatPublishedAt(iso: string | null | undefined): string {
   return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
+function formatMMSS(sec: number | null | undefined): string {
+  if (typeof sec !== 'number' || !Number.isFinite(sec) || sec <= 0) {
+    return '00:00';
+  }
+  const totalSeconds = Math.floor(sec);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`;
+}
+
+function buildDefaultDiagnosticZipName(now: Date = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  const ss = String(now.getSeconds()).padStart(2, '0');
+  return `PUBGAutoRec-diag-${y}${m}${d}-${hh}${mm}${ss}.zip`;
+}
+
+function formatVramLabel(vramMb: number | null | undefined): string {
+  if (typeof vramMb !== 'number' || !Number.isFinite(vramMb) || vramMb <= 0) {
+    return '';
+  }
+  if (vramMb >= 1024) {
+    return `${(vramMb / 1024).toFixed(1)} GB`;
+  }
+  return `${Math.round(vramMb)} MB`;
+}
+
+function getGpuPreferenceLabel(pref: ObsGpuPreference | null | undefined): string {
+  switch (pref) {
+    case 'high_performance':
+      return '高性能独显 (GpuPreference=2)';
+    case 'power_saving':
+      return '省电/核显 (GpuPreference=1)';
+    case 'not_set':
+      return '系统默认（未写入偏好）';
+    default:
+      return '未知';
+  }
+}
+
+function getEncoderFriendlyLabel(encoderId: string | null | undefined): string {
+  switch (encoderId) {
+    case 'jim_nvenc':
+      return 'NVIDIA NVENC 硬件编码';
+    case 'h264_texture_amf':
+      return 'AMD AMF 硬件编码';
+    case 'obs_qsv11_v2':
+      return 'Intel QuickSync 硬件编码';
+    case 'obs_x264':
+      return 'CPU 软编码 (x264)';
+    default:
+      return encoderId || '未知';
+  }
+}
+
 function getUpdateStageLabel(stage: string | null | undefined): string {
   switch (stage) {
     case 'downloading':
@@ -632,6 +693,14 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
   const startUpdateDownload = useAppStore((s) => s.startUpdateDownload);
   const cancelUpdateDownload = useAppStore((s) => s.cancelUpdateDownload);
+  const gpuDiagnostics = useAppStore((s) => s.gpuDiagnostics);
+  const diagnosticSummary = useAppStore((s) => s.diagnosticSummary);
+  const exportingDiagnostic = useAppStore((s) => s.exportingDiagnostic);
+  const updatingGpuPreference = useAppStore((s) => s.updatingGpuPreference);
+  const refreshGpuDiagnostics = useAppStore((s) => s.refreshGpuDiagnostics);
+  const setObsGpuPreference = useAppStore((s) => s.setObsGpuPreference);
+  const refreshDiagnosticSummary = useAppStore((s) => s.refreshDiagnosticSummary);
+  const exportDiagnosticZip = useAppStore((s) => s.exportDiagnosticZip);
 
   const [activeTab, setActiveTab] = useState<SettingsTab>('storage');
   const [draft, setDraft] = useState<AppConfig | null>(() =>
@@ -645,9 +714,12 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
 
   // Recording & About tab UI state
   const [refreshingAudioDevices, setRefreshingAudioDevices] = useState(false);
+  const [refreshingGpuDiagnostics, setRefreshingGpuDiagnostics] = useState(false);
   const [checkingReplay, setCheckingReplay] = useState(false);
   const [localCheckingUpdate, setLocalCheckingUpdate] = useState(false);
   const [preparingUpdateDownload, setPreparingUpdateDownload] = useState(false);
+  const [includeObsLogs, setIncludeObsLogs] = useState(true);
+  const [pickingDiagPath, setPickingDiagPath] = useState(false);
 
   // Plugin tab UI state
   const [refreshingPlugins, setRefreshingPlugins] = useState(false);
@@ -691,9 +763,12 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
       setLoginError(null);
       setQrPreview(null);
       setRefreshingAudioDevices(false);
+      setRefreshingGpuDiagnostics(false);
       setCheckingReplay(false);
       setLocalCheckingUpdate(false);
       setPreparingUpdateDownload(false);
+      setIncludeObsLogs(true);
+      setPickingDiagPath(false);
     }
   }, [isOpen, config, cancelPluginLogin]);
 
@@ -701,6 +776,16 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     if (!isOpen || activeTab !== 'recording' || !obsConnected) return;
     void refreshObsAudioDevices();
   }, [isOpen, activeTab, obsConnected, refreshObsAudioDevices]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'recording') return;
+    void refreshGpuDiagnostics();
+  }, [isOpen, activeTab, refreshGpuDiagnostics]);
+
+  useEffect(() => {
+    if (!isOpen || activeTab !== 'about') return;
+    void refreshDiagnosticSummary();
+  }, [isOpen, activeTab, refreshDiagnosticSummary]);
 
   useEffect(() => {
     if (!isOpen || activeTab !== 'plugins') return;
@@ -1068,6 +1153,48 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     }
   };
 
+  const handleRefreshGpuDiagnostics = async () => {
+    setRefreshingGpuDiagnostics(true);
+    try {
+      await refreshGpuDiagnostics();
+    } finally {
+      setRefreshingGpuDiagnostics(false);
+    }
+  };
+
+  const handleSetObsGpuPreference = async (mode: 'high_performance' | 'remove') => {
+    setErrorMsg(null);
+    try {
+      await setObsGpuPreference(mode);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '更新便携 OBS 显卡偏好失败');
+    }
+  };
+
+  const handleExportDiagnosticZipWithDialog = async () => {
+    setErrorMsg(null);
+    setPickingDiagPath(true);
+    try {
+      const defaultName = buildDefaultDiagnosticZipName();
+      const chosenPath = await ipc.pickSaveZipPath(defaultName);
+      if (!chosenPath) return;
+      await exportDiagnosticZip(chosenPath, includeObsLogs, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '导出诊断包失败');
+    } finally {
+      setPickingDiagPath(false);
+    }
+  };
+
+  const handleQuickExportDiagnosticZip = async () => {
+    setErrorMsg(null);
+    try {
+      await exportDiagnosticZip(null, includeObsLogs, true);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : '快速导出诊断包失败');
+    }
+  };
+
   const handleSave = async () => {
     setErrorMsg(null);
     const sanitized = sanitizeConfig(activeDraft);
@@ -1107,8 +1234,8 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
     }
   })();
 
-  const displayVersion = appDisplayVersion || 'alpha0.3';
-  const semver = appSemver || '0.3.0-alpha.3';
+  const displayVersion = appDisplayVersion || 'alpha0.4';
+  const semver = appSemver || '0.4.0-alpha.4';
   const desktopAudioOptions = buildAudioDeviceOptions(
     obsAudioDevices?.desktop ?? [],
     activeDraft.desktop_audio_device_id,
@@ -1121,6 +1248,14 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
   const updaterDraft = activeDraft.updater ?? DEFAULT_UPDATER_CONFIG;
   const isCheckingUpdates = updateChecking || localCheckingUpdate;
   const hasUpdateAvailable = Boolean(availableUpdate?.has_update);
+  const isExportingDiag = exportingDiagnostic || pickingDiagPath;
+  const diagSegmentCount = diagnosticSummary?.segment_count ?? 0;
+  const diagTotalRecordedSec = diagnosticSummary?.total_recorded_sec ?? 0;
+  const diagRoughCutMatches = diagnosticSummary?.rough_cut_matches ?? 0;
+  const diagRoughCutClips = diagnosticSummary?.rough_cut_clips ?? 0;
+  const diagExportCount = diagnosticSummary?.export_count ?? 0;
+  const diagAnomalyCount = diagnosticSummary?.anomaly_count ?? 0;
+  const diagAnomalies = diagnosticSummary?.anomalies ?? [];
 
   return (
     <div
@@ -1136,7 +1271,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
         className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl bg-[#14171F] border border-white/10 shadow-2xl overflow-hidden text-slate-100"
       >
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/8 bg-[#10131A]">
+        <div className="shrink-0 flex items-center justify-between px-5 py-3.5 border-b border-white/8 bg-[#10131A]">
           <div className="flex items-center gap-3">
             <div className="h-8 w-8 rounded-lg bg-[#F5A623]/15 border border-[#F5A623]/30 flex items-center justify-center text-[#F5A623]">
               <Settings className="h-4 w-4" />
@@ -1163,7 +1298,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
         <div
           role="tablist"
           aria-label="设置分类"
-          className="flex items-center gap-1 px-5 pt-2 border-b border-white/8 bg-[#10131A]/70 overflow-x-auto"
+          className="shrink-0 flex items-center gap-1 px-5 pt-2 border-b border-white/8 bg-[#10131A]/70 overflow-x-auto overflow-y-hidden"
         >
           {TABS.map((tab) => {
             const Icon = tab.icon;
@@ -1175,7 +1310,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                 role="tab"
                 aria-selected={active}
                 onClick={() => setActiveTab(tab.id)}
-                className={`relative flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-t-lg transition-colors whitespace-nowrap ${
+                className={`relative shrink-0 flex items-center gap-2 px-4 py-2.5 text-sm font-medium rounded-t-lg transition-colors whitespace-nowrap ${
                   active
                     ? 'text-[#F5A623] bg-[#14171F]'
                     : 'text-slate-400 hover:text-slate-200 hover:bg-white/4'
@@ -1200,7 +1335,7 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
         </div>
 
         {/* Tab Body */}
-        <div role="tabpanel" className="flex-1 overflow-y-auto p-5 space-y-4">
+        <div role="tabpanel" className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
           {/* Tab 1: 存储路径 */}
           {activeTab === 'storage' && (
             <>
@@ -1544,13 +1679,13 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
 
                 <div className="space-y-2">
                   <div className="text-xs font-medium text-slate-300">捕获模式</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     {(
                       [
                         {
                           value: 'game' as CaptureMode,
                           title: '游戏窗口',
-                          desc: '仅锁定 TslGame.exe 窗口画面，Alt-Tab 切出防桌面隐私泄密',
+                          desc: '锁定 PUBG 游戏渲染窗口，零拷贝且 Alt-Tab 切出防桌面隐私泄密，推荐全屏与无边框玩家首选',
                         },
                         {
                           value: 'game_fullscreen' as CaptureMode,
@@ -1558,17 +1693,25 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                           desc: '捕获任意全屏独占游戏画面，适配全屏独占渲染模式',
                         },
                         {
+                          value: 'window_wgc' as CaptureMode,
+                          title: '窗口捕获 (WGC 无注入)',
+                          desc: '通过 Windows Graphics Capture 零注入捕获窗口；推荐无边框窗口/窗口化玩家使用；独占全屏请优先使用「游戏窗口」或「全屏游戏」',
+                        },
+                        {
                           value: 'display' as CaptureMode,
                           title: '显示器捕获',
-                          desc: '捕获主显示器全屏画面，遇到游戏捕获黑屏时即时热切换兜底',
+                          desc: '捕获主显示器全屏画面，双显卡下经 WGC 跨卡可用，作为兜底模式',
                         },
                       ] as const
                     ).map((opt) => {
                       const selected = activeDraft.capture_mode === opt.value;
+                      const descId = `cfg-capture-mode-desc-${opt.value}`;
                       return (
                         <button
                           key={opt.value}
                           type="button"
+                          aria-label={opt.title}
+                          aria-describedby={descId}
                           aria-pressed={selected}
                           onClick={() =>
                             updateDraft((prev) => ({ ...prev, capture_mode: opt.value }))
@@ -1589,7 +1732,12 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                             </span>
                             {selected && <Check className="h-4 w-4 text-[#F5A623] shrink-0" />}
                           </div>
-                          <p className="text-xs text-slate-400 mt-1 leading-relaxed">{opt.desc}</p>
+                          <p
+                            id={descId}
+                            className="text-xs text-slate-400 mt-1 leading-relaxed"
+                          >
+                            {opt.desc}
+                          </p>
                         </button>
                       );
                     })}
@@ -1644,6 +1792,182 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                     })}
                   </div>
                 </div>
+              </section>
+
+              <section
+                data-testid="settings-gpu-card"
+                className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Cpu className="h-4 w-4 text-[#F5A623] shrink-0" />
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="text-sm font-semibold text-white">显卡与编码器状态</h3>
+                        {gpuDiagnostics && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                              gpuDiagnostics.is_hybrid_laptop
+                                ? 'border-[#F5A623]/30 bg-[#F5A623]/12 text-[#F5A623]'
+                                : 'border-white/10 bg-white/6 text-slate-300'
+                            }`}
+                          >
+                            {gpuDiagnostics.is_hybrid_laptop
+                              ? '双显卡笔记本 (Optimus)'
+                              : '标准显卡环境'}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        基于 DXGI 适配器枚举与 OBS 30.2.3 原生探测，自动选择零 3D 竞争硬件编码器
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleRefreshGpuDiagnostics()}
+                    disabled={refreshingGpuDiagnostics || updatingGpuPreference}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors shrink-0 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3.5 w-3.5 ${refreshingGpuDiagnostics ? 'animate-spin' : ''}`}
+                    />
+                    <span>{refreshingGpuDiagnostics ? '检测中...' : '刷新检测'}</span>
+                  </button>
+                </div>
+
+                {gpuDiagnostics ? (
+                  <div className="space-y-3">
+                    <div className="rounded-lg border border-white/8 bg-[#14171F]/70 p-3 space-y-2">
+                      <div className="text-[11px] font-medium text-slate-400">
+                        检测到的 DXGI 显卡
+                      </div>
+                      {gpuDiagnostics.adapters.length > 0 ? (
+                        <div className="space-y-1.5">
+                          {gpuDiagnostics.adapters.map((adapter) => {
+                            const vramText = formatVramLabel(adapter.dedicated_vram_mb);
+                            return (
+                              <div
+                                key={`${adapter.index}-${adapter.luid_hex}-${adapter.name}`}
+                                className="flex flex-wrap items-center justify-between gap-2 text-xs"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span
+                                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium shrink-0 ${
+                                      adapter.is_discrete
+                                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/25'
+                                        : 'bg-white/8 text-slate-300 border border-white/10'
+                                    }`}
+                                  >
+                                    {adapter.is_discrete ? '独显' : '核显'}
+                                  </span>
+                                  <span className="text-slate-100 font-medium truncate">
+                                    {adapter.name}
+                                  </span>
+                                </div>
+                                {vramText && (
+                                  <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                                    {vramText}
+                                  </span>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-slate-500">未检测到 DXGI 硬件适配器</p>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      <div className="rounded-lg border border-white/8 bg-[#14171F]/70 px-3 py-2.5 space-y-1">
+                        <div className="text-[11px] text-slate-400">当前 OBS 30.2.3 编码器</div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-medium text-slate-100">
+                            {getEncoderFriendlyLabel(gpuDiagnostics.selected_encoder_id)}
+                          </span>
+                          <code className="rounded bg-[#0F1116] border border-white/10 px-1.5 py-0.5 text-[11px] font-mono text-[#F5A623]">
+                            {gpuDiagnostics.selected_encoder_id}
+                          </code>
+                        </div>
+                      </div>
+
+                      <div className="rounded-lg border border-white/8 bg-[#14171F]/70 px-3 py-2.5 space-y-1">
+                        <div className="text-[11px] text-slate-400">OBS 实际渲染显卡 (D3D11)</div>
+                        <div className="text-xs font-medium text-slate-100 truncate">
+                          {gpuDiagnostics.obs_actual_d3d11_adapter ||
+                            (gpuDiagnostics.is_managed_portable_obs
+                              ? '待托管便携 OBS 连接后读取'
+                              : '外置 OBS / 未检测')}
+                        </div>
+                        {gpuDiagnostics.is_hybrid_laptop && (
+                          <div className="text-[11px] text-slate-400">
+                            系统偏好：{getGpuPreferenceLabel(gpuDiagnostics.obs_gpu_preference)}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {gpuDiagnostics.warning_message && (
+                      <div
+                        role="status"
+                        data-testid="settings-gpu-warning"
+                        className="flex items-start gap-2 rounded-lg border border-[#F5A623]/35 bg-[#F5A623]/10 px-3 py-2.5 text-xs text-amber-200 leading-relaxed"
+                      >
+                        <AlertTriangle className="h-4 w-4 text-[#F5A623] shrink-0 mt-0.5" />
+                        <span>{gpuDiagnostics.warning_message}</span>
+                      </div>
+                    )}
+
+                    {gpuDiagnostics.restart_pending && (
+                      <div
+                        data-testid="settings-gpu-restart-pending"
+                        className="flex items-center gap-2 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2 text-xs text-sky-200"
+                      >
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400 shrink-0" />
+                        <span>
+                          正在等待便携 OBS 重启并重新检测 D3D11 渲染显卡，生效后将自动刷新
+                        </span>
+                      </div>
+                    )}
+
+                    {gpuDiagnostics.is_hybrid_laptop &&
+                      gpuDiagnostics.is_managed_portable_obs && (
+                        <div className="rounded-lg border border-white/8 bg-[#14171F]/70 p-3 space-y-2.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={updatingGpuPreference}
+                              onClick={() => void handleSetObsGpuPreference('high_performance')}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] hover:bg-[#f6b13c] px-3.5 py-1.5 text-xs font-semibold text-[#0F1116] shadow-sm transition-colors disabled:opacity-50"
+                            >
+                              {updatingGpuPreference && (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              )}
+                              <span>锁定便携 OBS 使用高性能独显</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={updatingGpuPreference}
+                              onClick={() => void handleSetObsGpuPreference('remove')}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#181B23] px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-red-500/40 hover:text-red-300 transition-colors disabled:opacity-50"
+                            >
+                              <span>移除显卡偏好</span>
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-slate-400 leading-relaxed">
+                            {
+                              '仅写入当前用户 HKCU\\...\\UserGpuPreferences 指向当前 obs64.exe 路径，网吧/U 盘换机可随时一键移除，不会静默写入'
+                            }
+                          </p>
+                        </div>
+                      )}
+                  </div>
+                ) : (
+                  <div className="rounded-lg border border-white/8 bg-[#14171F]/70 px-3.5 py-3 text-xs text-slate-400">
+                    尚未获取到显卡与编码器探测信息，可点击右上角「刷新检测」重新探测。
+                  </div>
+                )}
               </section>
 
               <section className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-4">
@@ -3021,12 +3345,112 @@ export function SettingsModal({ isOpen, onClose }: SettingsModalProps) {
                   </section>
                 )
               )}
+
+              {/* Runtime Logs & Diagnostic ZIP Card */}
+              <section
+                data-testid="settings-diagnostic-card"
+                className="rounded-lg bg-[#181B23] border border-white/8 p-4 space-y-3.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <FileArchive className="h-4 w-4 text-[#F5A623] shrink-0" />
+                    <div>
+                      <h3 className="text-sm font-semibold text-white">运行日志与诊断包</h3>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        一键打包脱敏运行日志、会话台账与 AI 排错指引，快速定位黑屏、掉帧或粗剪异常
+                      </p>
+                    </div>
+                  </div>
+                  {diagAnomalyCount > 0 && (
+                    <span
+                      data-testid="settings-diagnostic-anomaly-badge"
+                      className="inline-flex items-center gap-1 rounded-full border border-[#F5A623]/35 bg-[#F5A623]/15 px-2.5 py-0.5 text-[11px] font-medium text-[#F5A623] shrink-0"
+                    >
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                      <span>检测到 {diagAnomalyCount} 项异常</span>
+                    </span>
+                  )}
+                </div>
+
+                {/* 1-line Session Summary */}
+                <div className="rounded-lg border border-white/8 bg-[#14171F]/70 px-3.5 py-2.5 space-y-2">
+                  <p className="text-xs text-slate-200 tabular-nums leading-relaxed">
+                    {`本次会话：已录制 ${diagSegmentCount} 段（${formatMMSS(diagTotalRecordedSec)}）· 粗剪 ${diagRoughCutMatches} 局 / ${diagRoughCutClips} 片段 · 导出 ${diagExportCount} 次`}
+                  </p>
+                  {diagAnomalies.length > 0 && (
+                    <ul className="space-y-1 border-t border-white/6 pt-2">
+                      {diagAnomalies.map((item, idx) => (
+                        <li
+                          key={`${item.code}-${idx}`}
+                          className="flex items-start gap-1.5 text-[11px] text-amber-200/90"
+                        >
+                          <span className="font-mono text-[#F5A623] shrink-0">[{item.code}]</span>
+                          <span>{item.message}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Include Portable OBS Logs Checkbox */}
+                <label
+                  htmlFor="diag-include-obs-logs"
+                  className="flex flex-wrap items-center gap-2 text-xs text-slate-200 cursor-pointer select-none"
+                >
+                  <input
+                    id="diag-include-obs-logs"
+                    type="checkbox"
+                    checked={includeObsLogs}
+                    disabled={isExportingDiag}
+                    onChange={(e) => setIncludeObsLogs(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-white/20 bg-[#0F1116] accent-[#F5A623] disabled:opacity-50"
+                  />
+                  <span>附带便携 OBS 日志（自动脱敏，推荐开启）</span>
+                  {diagnosticSummary && !diagnosticSummary.obs_logs_available && (
+                    <span className="text-[11px] text-slate-500">
+                      （当前未检测到便携 OBS 日志）
+                    </span>
+                  )}
+                </label>
+
+                {/* Immediate Export Actions (independent of Save) */}
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isExportingDiag}
+                    onClick={() => void handleExportDiagnosticZipWithDialog()}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#F5A623] hover:bg-[#f6b13c] px-3.5 py-2 text-xs font-semibold text-[#0F1116] shadow-sm transition-colors disabled:opacity-50"
+                  >
+                    {isExportingDiag ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <FileArchive className="h-3.5 w-3.5" />
+                    )}
+                    <span>导出诊断包 (.zip)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isExportingDiag}
+                    onClick={() => void handleQuickExportDiagnosticZip()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-white/12 bg-[#14171F] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-[#F5A623]/50 hover:text-[#F5A623] transition-colors disabled:opacity-50"
+                  >
+                    <FolderOpen className="h-3.5 w-3.5" />
+                    <span>快速导出到 logs 并打开</span>
+                  </button>
+                </div>
+
+                {/* Verbatim Privacy Note (Spec §5.4E) */}
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  诊断包内置 agent.md 指引与脱敏日志，可直接拖给 AI 或开发者定位问题（已自动抹除密码、Cookie 与系统用户名）
+                </p>
+              </section>
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-white/8 bg-[#10131A]">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-t border-white/8 bg-[#10131A]">
           <div className="flex items-center gap-3 min-w-0">
             <span className="rounded-md border border-white/8 bg-[#181B23] px-2.5 py-1 text-xs font-mono text-slate-400">
               PUBGAutoRec {displayVersion} ({semver})

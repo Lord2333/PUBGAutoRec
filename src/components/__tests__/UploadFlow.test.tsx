@@ -33,6 +33,20 @@ const mockIpc = vi.hoisted(() => ({
   getExportMeta: vi.fn(),
   confirmExitCancelUploads: vi.fn(),
   openExternalUrl: vi.fn(),
+  checkPubgStatus: vi.fn(),
+  checkPubgReplaySetting: vi.fn(),
+  listObsAudioDevices: vi.fn(),
+  retryRoughCut: vi.fn(),
+  dismissRoughCutJob: vi.fn(),
+  checkForUpdates: vi.fn(),
+  downloadAndApplyUpdate: vi.fn(),
+  cancelUpdateDownload: vi.fn(),
+  confirmAppExit: vi.fn(),
+  getGpuDiagnostics: vi.fn(),
+  setObsGpuPreference: vi.fn(),
+  getDiagnosticSummary: vi.fn(),
+  exportDiagnosticZip: vi.fn(),
+  pickSaveZipPath: vi.fn(),
 }));
 
 const mockQrToDataURL = vi.hoisted(() => vi.fn());
@@ -242,6 +256,11 @@ beforeEach(() => {
   mockIpc.cancelUpload.mockResolvedValue(undefined);
   mockIpc.openExternalUrl.mockResolvedValue(undefined);
   mockIpc.subscribeEvents.mockResolvedValue(() => {});
+  mockIpc.getGpuDiagnostics.mockResolvedValue(null);
+  mockIpc.setObsGpuPreference.mockResolvedValue(null);
+  mockIpc.getDiagnosticSummary.mockResolvedValue(null);
+  mockIpc.exportDiagnosticZip.mockResolvedValue(null);
+  mockIpc.pickSaveZipPath.mockResolvedValue(null);
 
   useAppStore.setState({
     ...structuredClone(INITIAL_STORE_STATE),
@@ -273,7 +292,7 @@ describe('UploadFlow', () => {
     rerender(<UploadModal />);
 
     expect(screen.getByTestId('upload-empty-plugins')).toBeInTheDocument();
-    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.3-win-x64\.zip/)).toBeInTheDocument();
+    expect(screen.getByText(/PUBGAutoRec-plugins-alpha0\.4-win-x64\.zip/)).toBeInTheDocument();
     expect(screen.getByText(/docs\/PLUGIN_PROTOCOL\.md/)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /打开插件目录/ }));
@@ -455,6 +474,20 @@ describe('UploadFlow', () => {
     const header = screen.getByRole('banner');
     const pillButton = within(header).getByRole('button', { name: /上传中.*42%/ });
     expect(pillButton).toBeInTheDocument();
+    expect(pillButton.className).toContain('whitespace-nowrap');
+
+    const storageStats = within(header).getByTestId('topbar-storage-stats');
+    const pubgPill = within(header).getByTestId('topbar-pubg-status');
+    const obsPill = within(header).getByTestId('topbar-obs-status');
+    expect(
+      pillButton.compareDocumentPosition(storageStats) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      storageStats.compareDocumentPosition(pubgPill) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      pubgPill.compareDocumentPosition(obsPill) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
 
     // Clicking TopBar pill reopens UploadModal showing completed URL & openExternalUrl action
     await user.click(pillButton);

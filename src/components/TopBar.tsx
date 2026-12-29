@@ -191,7 +191,7 @@ export function TopBar() {
 
   return (
     <header className="h-[44px] shrink-0 bg-[#14171F] border-b border-white/[0.08] px-3.5 flex items-center justify-between gap-4 select-none">
-      {/* Left: Brand monogram + name + version + PUBG process status pill */}
+      {/* Left: Brand monogram + name + version */}
       <div className="flex items-center gap-2.5 min-w-0">
         <div className="flex items-center gap-2 shrink-0">
           <svg
@@ -218,6 +218,50 @@ export function TopBar() {
         >
           {appDisplayVersion}
         </span>
+      </div>
+
+      {/* Right: Background upload pill + Storage telemetry + PUBG status pill + OBS status pill */}
+      <div className="flex items-center gap-3 shrink-0">
+        {uploadPill && (
+          <button
+            type="button"
+            onClick={() => void openUploadModal(null)}
+            title={uploadPill.title}
+            aria-label={uploadPill.label}
+            data-testid="topbar-upload-pill"
+            className={[
+              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0',
+              uploadPill.pillClass,
+            ].join(' ')}
+          >
+            {uploadPill.kind === 'running' && (
+              <Upload className="w-3.5 h-3.5 shrink-0 animate-pulse" aria-hidden="true" />
+            )}
+            {uploadPill.kind === 'completed' && (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            {uploadPill.kind === 'error' && (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span className="leading-none tabular-nums">{uploadPill.label}</span>
+          </button>
+        )}
+
+        <div
+          data-testid="topbar-storage-stats"
+          title={`缓存目录: ${cacheLabel} · 素材目录: ${clipsLabel} · 已导出目录: ${exportsLabel}`}
+          className="flex items-center gap-1.5 text-[12px] text-slate-400 tabular-nums whitespace-nowrap"
+        >
+          <span>
+            缓存 <span className="text-slate-300">{cacheLabel}</span>
+          </span>
+          <span className="text-slate-600" aria-hidden="true">
+            ·
+          </span>
+          <span>
+            素材 <span className="text-slate-300">{clipsLabel}</span>
+          </span>
+        </div>
 
         <button
           type="button"
@@ -227,7 +271,7 @@ export function TopBar() {
           title={`自动监测 TslGame.exe · 局中按 ${hotkey} 可随时手动标记`}
           aria-label={pubgRunning ? 'PUBG 运行中' : 'PUBG 未运行'}
           className={[
-            'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors cursor-pointer shrink-0 disabled:opacity-70',
+            'inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0 disabled:opacity-70',
             pubgRunning
               ? 'bg-[#22C55E]/10 hover:bg-[#22C55E]/16 border-[#22C55E]/35 text-[#4ADE80]'
               : 'bg-[#1B1F29] hover:bg-[#232836] border-white/[0.08] text-slate-400 hover:text-slate-200',
@@ -246,49 +290,6 @@ export function TopBar() {
             {pubgRunning ? 'PUBG 运行中' : 'PUBG 未运行'}
           </span>
         </button>
-      </div>
-
-      {/* Right: Background upload pill + Storage telemetry + OBS status pill */}
-      <div className="flex items-center gap-3 shrink-0">
-        {uploadPill && (
-          <button
-            type="button"
-            onClick={() => void openUploadModal(null)}
-            title={uploadPill.title}
-            aria-label={uploadPill.label}
-            data-testid="topbar-upload-pill"
-            className={[
-              'inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors cursor-pointer shrink-0',
-              uploadPill.pillClass,
-            ].join(' ')}
-          >
-            {uploadPill.kind === 'running' && (
-              <Upload className="w-3.5 h-3.5 shrink-0 animate-pulse" aria-hidden="true" />
-            )}
-            {uploadPill.kind === 'completed' && (
-              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            )}
-            {uploadPill.kind === 'error' && (
-              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-            )}
-            <span className="leading-none tabular-nums">{uploadPill.label}</span>
-          </button>
-        )}
-
-        <div
-          title={`缓存目录: ${cacheLabel} · 素材目录: ${clipsLabel} · 已导出目录: ${exportsLabel}`}
-          className="flex items-center gap-1.5 text-[12px] text-slate-400 tabular-nums"
-        >
-          <span>
-            缓存 <span className="text-slate-300">{cacheLabel}</span>
-          </span>
-          <span className="text-slate-600" aria-hidden="true">
-            ·
-          </span>
-          <span>
-            素材 <span className="text-slate-300">{clipsLabel}</span>
-          </span>
-        </div>
 
         <button
           type="button"
@@ -297,7 +298,7 @@ export function TopBar() {
           title={obsMeta.title}
           aria-label={obsMeta.label}
           className={[
-            'inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[12px] font-medium transition-colors cursor-pointer',
+            'inline-flex items-center gap-2 px-2.5 py-1 rounded-md border text-[12px] font-medium whitespace-nowrap transition-colors cursor-pointer shrink-0',
             obsMeta.pillClass,
           ].join(' ')}
         >

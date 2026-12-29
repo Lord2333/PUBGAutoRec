@@ -3,6 +3,7 @@ import type {
   AppConfig,
   BootstrapState,
   DiscoveredPlugin,
+  GpuDiagnostics,
   MatchClip,
   MatchManifest,
   PluginManifest,
@@ -47,6 +48,11 @@ const ipcMock = vi.hoisted(() => ({
   downloadAndApplyUpdate: vi.fn(),
   cancelUpdateDownload: vi.fn(),
   confirmAppExit: vi.fn(),
+  getGpuDiagnostics: vi.fn(),
+  setObsGpuPreference: vi.fn(),
+  getDiagnosticSummary: vi.fn(),
+  exportDiagnosticZip: vi.fn(),
+  pickSaveZipPath: vi.fn(),
   openExternalUrl: vi.fn(),
   pickDirectory: vi.fn(),
   pickImageFile: vi.fn(),
@@ -238,17 +244,17 @@ function makeUpdateResult(
   overrides: Partial<UpdateCheckResult> = {},
 ): UpdateCheckResult {
   return {
-    current_version: '0.3.0-alpha.3',
+    current_version: '0.4.0-alpha.4',
     has_update: true,
     can_auto_apply: true,
-    latest_tag: 'alpha0.4',
-    latest_version: '0.4.0-alpha.4',
+    latest_tag: 'alpha0.5',
+    latest_version: '0.5.0-alpha.5',
     prerelease: true,
     published_at: '2026-12-30T00:00:00Z',
     notes: 'Fix stuff',
-    release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+    release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.5',
     download_url:
-      'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+      'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.5/PUBGAutoRec-alpha0.5-win-x64.exe',
     sha256: 'a'.repeat(64),
     size_bytes: 7_340_032,
     source_used: 'github',
@@ -260,8 +266,8 @@ function makeBootstrapState(
   overrides: Partial<BootstrapState> = {},
 ): BootstrapState {
   return {
-    app_display_version: 'alpha0.3',
-    app_semver: '0.3.0-alpha.3',
+    app_display_version: 'alpha0.4',
+    app_semver: '0.4.0-alpha.4',
     config: makeConfig(),
     paths: {
       app_root: '/app',
@@ -285,6 +291,8 @@ function makeBootstrapState(
     rough_cut_jobs: [],
     pubg_replay_check: null,
     available_update: null,
+    gpu_diagnostics: null,
+    diagnostic_summary: null,
     ...overrides,
   };
 }
@@ -308,6 +316,10 @@ describe('useAppStore', () => {
       updateChecking: false,
       obsAudioDevices: { desktop: [], mic: [] },
       exportAudioMode: 'all',
+      gpuDiagnostics: null,
+      diagnosticSummary: null,
+      exportingDiagnostic: false,
+      updatingGpuPreference: false,
       matches: [],
       exportedVideos: [],
       toasts: [],
@@ -359,8 +371,8 @@ describe('useAppStore', () => {
     const state = useAppStore.getState();
     expect(state.initialized).toBe(true);
     expect(state.loading).toBe(false);
-    expect(state.appDisplayVersion).toBe('alpha0.3');
-    expect(state.appSemver).toBe('0.3.0-alpha.3');
+    expect(state.appDisplayVersion).toBe('alpha0.4');
+    expect(state.appSemver).toBe('0.4.0-alpha.4');
     expect(state.matches.map((m) => m.folder_name)).toEqual([
       newestMatch.folder_name,
       olderMatch.folder_name,
@@ -1817,7 +1829,7 @@ describe('useAppStore', () => {
 
     const update = makeUpdateResult();
     useAppStore.getState().handleUpdateAvailable(update);
-    expect(useAppStore.getState().availableUpdate?.latest_tag).toBe('alpha0.4');
+    expect(useAppStore.getState().availableUpdate?.latest_tag).toBe('alpha0.5');
 
     ipcMock.checkForUpdates.mockResolvedValueOnce({
       ...update,
@@ -1854,5 +1866,204 @@ describe('useAppStore', () => {
     resolveDownload();
     await dlPromise;
     expect(useAppStore.getState().updateDownloading).toBe(false);
+  });
+
+  it('hydrates alpha0.4 gpuDiagnostics/diagnosticSummary, refetches GPU diagnostics when OBS returns to idle after restart_pending, and exports diagnostic ZIP', async () => {
+    const initialGpu: GpuDiagnostics = {
+      adapters: [
+        {
+          index: 0,
+          name: 'AMD Radeon(TM) 780M Graphics',
+          vendor_id: 0x1002,
+          device_id: 0x15bf,
+          dedicated_vram_mb: 4096,
+          luid_hex: '0:1',
+          is_discrete: false,
+        },
+        {
+          index: 1,
+          name: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+          vendor_id: 0x10de,
+          device_id: 0x2860,
+          dedicated_vram_mb: 8192,
+          luid_hex: '0:2',
+          is_discrete: true,
+        },
+      ],
+      is_hybrid_laptop: true,
+      selected_encoder: 'jim_nvenc',
+      selected_encoder_id: 'jim_nvenc',
+      encoder_probes: [],
+      obs_gpu_preference: 'high_performance',
+      obs_actual_d3d11_adapter: 'AMD Radeon(TM) 780M Graphics',
+      nvenc_cuda_fallback: true,
+      obs_running_on_igpu: true,
+      is_managed_portable_obs: true,
+      restart_pending: false,
+      warning_message: 'OBS 当前运行在核显上',
+    };
+    ipcMock.getBootstrapState.mockResolvedValueOnce(
+      makeBootstrapState({
+        app_display_version: 'alpha0.4',
+        app_semver: '0.4.0-alpha.4',
+        gpu_diagnostics: initialGpu,
+        diagnostic_summary: {
+          segment_count: 2,
+          total_recorded_sec: 125,
+          rough_cut_matches: 1,
+          rough_cut_clips: 6,
+          export_count: 1,
+          anomaly_count: 1,
+          anomalies: [
+            {
+              code: 'OBS_RUNNING_ON_IGPU',
+              severity: 'warning',
+              message: '核显告警',
+            },
+          ],
+          obs_logs_available: true,
+        },
+      }),
+    );
+
+    await useAppStore.getState().bootstrap();
+    expect(useAppStore.getState().appDisplayVersion).toBe('alpha0.4');
+    expect(useAppStore.getState().appSemver).toBe('0.4.0-alpha.4');
+    expect(useAppStore.getState().gpuDiagnostics?.obs_running_on_igpu).toBe(true);
+    expect(useAppStore.getState().diagnosticSummary?.segment_count).toBe(2);
+
+    // Calling setObsGpuPreference('remove') sets restart_pending=true; subsequent obs-status -> idle triggers refreshGpuDiagnostics()
+    ipcMock.setObsGpuPreference.mockResolvedValueOnce({
+      ...initialGpu,
+      restart_pending: true,
+      obs_gpu_preference: 'not_set',
+    });
+    ipcMock.getGpuDiagnostics.mockResolvedValueOnce({
+      ...initialGpu,
+      restart_pending: false,
+      obs_running_on_igpu: false,
+      warning_message: null,
+    });
+    await useAppStore.getState().setObsGpuPreference('remove');
+    expect(useAppStore.getState().gpuDiagnostics?.restart_pending).toBe(true);
+    expect(useAppStore.getState().updatingGpuPreference).toBe(false);
+    expect(useAppStore.getState().toasts.at(-1)?.level).toBe('success');
+
+    useAppStore.getState().handleObsStateChanged({ state: 'idle' });
+    await vi.waitFor(() =>
+      expect(ipcMock.getGpuDiagnostics).toHaveBeenCalledTimes(1),
+    );
+    expect(useAppStore.getState().gpuDiagnostics?.restart_pending).toBe(false);
+    expect(useAppStore.getState().gpuDiagnostics?.obs_running_on_igpu).toBe(false);
+
+    // exportDiagnosticZip forwards targetPath, includeObsLogs, revealAfterExport and pushes success toast
+    ipcMock.exportDiagnosticZip.mockResolvedValueOnce({
+      zip_path: 'C:\\Users\\Test\\Desktop\\PUBGAutoRec-diag-20261229-120000.zip',
+      size_bytes: 42_000,
+      included_files: ['agent.md', 'summary.json'],
+      anomaly_count: 1,
+    });
+    const res = await useAppStore
+      .getState()
+      .exportDiagnosticZip(
+        'C:\\Users\\Test\\Desktop\\PUBGAutoRec-diag-20261229-120000.zip',
+        true,
+        true,
+      );
+    expect(ipcMock.exportDiagnosticZip).toHaveBeenCalledWith(
+      'C:\\Users\\Test\\Desktop\\PUBGAutoRec-diag-20261229-120000.zip',
+      true,
+      true,
+    );
+    expect(res?.size_bytes).toBe(42_000);
+    expect(useAppStore.getState().exportingDiagnostic).toBe(false);
+    expect(useAppStore.getState().toasts.at(-1)?.level).toBe('success');
+  });
+
+  it('handles gpu-diagnostics-updated event, disconnected/connecting -> idle refetch, refreshDiagnosticSummary, and error toasts', async () => {
+    const updatedDiag: GpuDiagnostics = {
+      adapters: [],
+      is_hybrid_laptop: true,
+      selected_encoder: 'jim_nvenc',
+      selected_encoder_id: 'jim_nvenc',
+      encoder_probes: [],
+      obs_gpu_preference: 'high_performance',
+      obs_actual_d3d11_adapter: 'NVIDIA GeForce RTX 4070 Laptop GPU',
+      nvenc_cuda_fallback: false,
+      obs_running_on_igpu: false,
+      is_managed_portable_obs: true,
+      restart_pending: false,
+      warning_message: null,
+    };
+
+    // Real-time event handler replaces gpuDiagnostics immediately
+    useAppStore.getState().handleGpuDiagnosticsUpdated(updatedDiag);
+    expect(useAppStore.getState().gpuDiagnostics).toEqual(updatedDiag);
+
+    // Transition disconnected -> idle triggers refreshGpuDiagnostics even when restart_pending is false
+    ipcMock.getGpuDiagnostics.mockResolvedValueOnce({
+      ...updatedDiag,
+      obs_actual_d3d11_adapter: 'RTX 4070',
+    });
+    useAppStore.setState({ obsState: { state: 'disconnected' } });
+    useAppStore.getState().handleObsStateChanged({ state: 'idle' });
+    await vi.waitFor(() =>
+      expect(ipcMock.getGpuDiagnostics).toHaveBeenCalledTimes(1),
+    );
+    expect(useAppStore.getState().gpuDiagnostics?.obs_actual_d3d11_adapter).toBe(
+      'RTX 4070',
+    );
+
+    // Transition connecting -> idle also triggers refreshGpuDiagnostics
+    ipcMock.getGpuDiagnostics.mockResolvedValueOnce({
+      ...updatedDiag,
+      obs_actual_d3d11_adapter: 'RTX 4070 (reconnected)',
+    });
+    useAppStore.getState().handleObsStateChanged({ state: 'connecting' });
+    useAppStore.getState().handleObsStateChanged({ state: 'idle' });
+    await vi.waitFor(() =>
+      expect(ipcMock.getGpuDiagnostics).toHaveBeenCalledTimes(2),
+    );
+    expect(useAppStore.getState().gpuDiagnostics?.obs_actual_d3d11_adapter).toBe(
+      'RTX 4070 (reconnected)',
+    );
+
+    // refreshDiagnosticSummary populates diagnosticSummary
+    ipcMock.getDiagnosticSummary.mockResolvedValueOnce({
+      segment_count: 3,
+      total_recorded_sec: 300,
+      rough_cut_matches: 2,
+      rough_cut_clips: 9,
+      export_count: 1,
+      anomaly_count: 0,
+      anomalies: [],
+      obs_logs_available: true,
+    });
+    const summary = await useAppStore.getState().refreshDiagnosticSummary();
+    expect(summary?.segment_count).toBe(3);
+    expect(useAppStore.getState().diagnosticSummary?.rough_cut_clips).toBe(9);
+
+    // Error handling pushes error toasts and resets busy flags
+    ipcMock.setObsGpuPreference.mockRejectedValueOnce(new Error('registry denied'));
+    const prefRes = await useAppStore
+      .getState()
+      .setObsGpuPreference('high_performance');
+    expect(prefRes).toBeNull();
+    expect(useAppStore.getState().updatingGpuPreference).toBe(false);
+    expect(useAppStore.getState().toasts.at(-1)).toMatchObject({
+      level: 'error',
+      message: 'registry denied',
+    });
+
+    ipcMock.exportDiagnosticZip.mockRejectedValueOnce(new Error('disk full'));
+    const expRes = await useAppStore
+      .getState()
+      .exportDiagnosticZip(null, true, true);
+    expect(expRes).toBeNull();
+    expect(useAppStore.getState().exportingDiagnostic).toBe(false);
+    expect(useAppStore.getState().toasts.at(-1)).toMatchObject({
+      level: 'error',
+      message: 'disk full',
+    });
   });
 });

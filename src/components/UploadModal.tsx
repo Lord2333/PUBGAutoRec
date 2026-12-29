@@ -1284,7 +1284,7 @@ export function UploadModal() {
                 <p className="text-xs text-slate-400 leading-relaxed">
                   PUBGAutoRec 本体保持纯离线与零登录。请下载官方插件包{' '}
                   <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-[#F5A623]">
-                    {`PUBGAutoRec-plugins-${appDisplayVersion || 'alpha0.3'}-win-x64.zip`}
+                    {`PUBGAutoRec-plugins-${appDisplayVersion || 'alpha0.4'}-win-x64.zip`}
                   </code>{' '}
                   （含 WebDAV / 115 网盘 / B 站 / 抖音助手）或将社区插件解压放入程序根目录{' '}
                   <code className="rounded bg-[#0F1116] px-1.5 py-0.5 font-mono text-[11px] text-slate-200">

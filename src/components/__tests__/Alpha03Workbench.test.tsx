@@ -42,6 +42,11 @@ const mockIpc = vi.hoisted(() => ({
   downloadAndApplyUpdate: vi.fn(),
   cancelUpdateDownload: vi.fn(),
   confirmAppExit: vi.fn(),
+  getGpuDiagnostics: vi.fn(),
+  setObsGpuPreference: vi.fn(),
+  getDiagnosticSummary: vi.fn(),
+  exportDiagnosticZip: vi.fn(),
+  pickSaveZipPath: vi.fn(),
 }));
 
 vi.mock('@/lib/ipc', async (importOriginal) => {
@@ -179,17 +184,17 @@ function makeSampleMatch(): MatchManifest {
 
 function makeUpdateAvailable(overrides: Partial<UpdateCheckResult> = {}): UpdateCheckResult {
   return {
-    current_version: '0.3.0-alpha.3',
+    current_version: '0.4.0-alpha.4',
     has_update: true,
     can_auto_apply: true,
-    latest_tag: 'alpha0.4',
-    latest_version: '0.4.0-alpha.4',
+    latest_tag: 'alpha0.5',
+    latest_version: '0.5.0-alpha.5',
     prerelease: true,
-    published_at: '2026-12-29T00:00:00Z',
+    published_at: '2026-12-30T00:00:00Z',
     notes: '稳定性与多音轨优化',
-    release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.4',
+    release_url: 'https://github.com/Lord2333/PUBGAutoRec/releases/tag/alpha0.5',
     download_url:
-      'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.4/PUBGAutoRec-alpha0.4-win-x64.exe',
+      'https://github.com/Lord2333/PUBGAutoRec/releases/download/alpha0.5/PUBGAutoRec-alpha0.5-win-x64.exe',
     sha256: 'a'.repeat(64),
     size_bytes: 7340032,
     source_used: 'github',
@@ -253,13 +258,18 @@ beforeEach(() => {
   } satisfies PubgReplayCheckResult);
   mockIpc.subscribeEvents.mockResolvedValue(() => {});
   mockIpc.confirmAppExit.mockResolvedValue(undefined);
+  mockIpc.getGpuDiagnostics.mockResolvedValue(null);
+  mockIpc.setObsGpuPreference.mockResolvedValue(null);
+  mockIpc.getDiagnosticSummary.mockResolvedValue(null);
+  mockIpc.exportDiagnosticZip.mockResolvedValue(null);
+  mockIpc.pickSaveZipPath.mockResolvedValue(null);
 
   useAppStore.setState({
     ...structuredClone(INITIAL_STORE_STATE),
     ...originalActions,
     initialized: true,
-    appDisplayVersion: 'alpha0.3',
-    appSemver: '0.3.0-alpha.3',
+    appDisplayVersion: 'alpha0.4',
+    appSemver: '0.4.0-alpha.4',
     config: makeConfig(),
     paths: makePaths(),
     matches: [],
@@ -277,7 +287,7 @@ afterEach(() => {
 });
 
 describe('Alpha 0.3 Workbench', () => {
-  it('shows PUBG status pill in TopBar, keeps TopBar OBS button, removes LeftRail OBS button, and displays update red dot', async () => {
+  it('shows PUBG status pill on right side of TopBar between storage and OBS pill, removes LeftRail OBS button, and displays update red dot', async () => {
     const user = userEvent.setup();
     const refreshPubgStatusSpy = vi.fn().mockResolvedValue(true);
 
@@ -296,12 +306,25 @@ describe('Alpha 0.3 Workbench', () => {
       </>,
     );
 
+    const storageStats = screen.getByTestId('topbar-storage-stats');
     const pubgPill = screen.getByTestId('topbar-pubg-status');
     expect(pubgPill).toHaveTextContent('PUBG 运行中');
+    expect(pubgPill.className).toContain('text-[12px]');
+    expect(pubgPill.className).toContain('whitespace-nowrap');
     expect(screen.queryByText(/手动标记/)).not.toBeInTheDocument();
 
     const obsButton = screen.getByTestId('topbar-obs-status');
     expect(obsButton).toBeInTheDocument();
+    expect(obsButton.className).toContain('whitespace-nowrap');
+    expect(storageStats.className).toContain('whitespace-nowrap');
+    expect(storageStats.parentElement).toBe(pubgPill.parentElement);
+    expect(pubgPill.parentElement).toBe(obsButton.parentElement);
+    expect(
+      storageStats.compareDocumentPosition(pubgPill) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      pubgPill.compareDocumentPosition(obsButton) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
     // Only TopBar renders an OBS button; LeftRail OBS button has been removed
     expect(screen.getAllByRole('button', { name: /OBS/i })).toEqual([obsButton]);
 
@@ -615,7 +638,7 @@ describe('Alpha 0.3 Workbench', () => {
     expect(screen.getByText('权限不足，无法读取 GameUserSettings.ini')).toBeInTheDocument();
   });
 
-  it('mounts RoughCutQueuePanel in empty library, wires all alpha0.3 subscribeEvents handlers, and shows persistent replay warning banner in App', async () => {
+  it('mounts RoughCutQueuePanel in empty library, wires all alpha0.4 subscribeEvents handlers, and shows persistent replay warning banner in App', async () => {
     const user = userEvent.setup();
     let capturedHandlers: SubscribeEventHandlers | undefined;
     mockIpc.subscribeEvents.mockImplementation(async (handlers: SubscribeEventHandlers) => {

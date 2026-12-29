@@ -177,6 +177,9 @@ export function App() {
         onPubgReplayAlert: (result) => {
           useAppStore.getState().handlePubgReplayAlert(result);
         },
+        onGpuDiagnosticsUpdated: (diag) => {
+          useAppStore.getState().handleGpuDiagnosticsUpdated(diag);
+        },
         onCloseConfirmNeeded: (evt) => {
           useAppStore.getState().setCloseConfirmOpen(true, evt);
         },

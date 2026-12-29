@@ -41,7 +41,7 @@ export interface WatermarkConfig {
   opacity: number;
 }
 
-export type CaptureMode = 'game' | 'game_fullscreen' | 'display';
+export type CaptureMode = 'game' | 'game_fullscreen' | 'window_wgc' | 'display';
 
 export type ExportAudioMode = 'all' | 'exclude_mic' | 'game_only' | 'mute';
 
@@ -262,6 +262,74 @@ export interface PubgStatusEvent {
   running: boolean;
 }
 
+export type ObsEncoder =
+  | 'jim_nvenc'
+  | 'amd_amf_h264'
+  | 'obs_qsv11'
+  | 'obs_x264';
+
+export type ObsGpuPreference =
+  | 'not_set'
+  | 'power_saving'
+  | 'high_performance'
+  | 'unknown';
+
+export interface GpuAdapterInfo {
+  index: number;
+  name: string;
+  vendor_id: number;
+  device_id: number;
+  dedicated_vram_mb: number;
+  luid_hex: string;
+  is_discrete: boolean;
+}
+
+export interface EncoderProbeDetail {
+  encoder: ObsEncoder;
+  available: boolean;
+  method: string;
+  detail: string;
+}
+
+export interface GpuDiagnostics {
+  adapters: GpuAdapterInfo[];
+  is_hybrid_laptop: boolean;
+  selected_encoder: ObsEncoder;
+  selected_encoder_id: string;
+  encoder_probes: EncoderProbeDetail[];
+  obs_gpu_preference: ObsGpuPreference;
+  obs_actual_d3d11_adapter: string | null;
+  nvenc_cuda_fallback: boolean;
+  obs_running_on_igpu: boolean;
+  is_managed_portable_obs: boolean;
+  restart_pending: boolean;
+  warning_message: string | null;
+}
+
+export interface DiagnosticAnomaly {
+  code: string;
+  severity: string;
+  message: string;
+}
+
+export interface DiagnosticSummaryPreview {
+  segment_count: number;
+  total_recorded_sec: number;
+  rough_cut_matches: number;
+  rough_cut_clips: number;
+  export_count: number;
+  anomaly_count: number;
+  anomalies: DiagnosticAnomaly[];
+  obs_logs_available: boolean;
+}
+
+export interface DiagnosticExportResult {
+  zip_path: string;
+  size_bytes: number;
+  included_files: string[];
+  anomaly_count: number;
+}
+
 export interface BootstrapState {
   app_display_version: string;
   app_semver: string;
@@ -276,6 +344,8 @@ export interface BootstrapState {
   rough_cut_jobs?: RoughCutJobRecord[];
   pubg_replay_check?: PubgReplayCheckResult | null;
   available_update?: UpdateCheckResult | null;
+  gpu_diagnostics?: GpuDiagnostics | null;
+  diagnostic_summary?: DiagnosticSummaryPreview | null;
 }
 
 export interface ExportSegmentInput {
